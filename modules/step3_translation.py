@@ -13,8 +13,13 @@ Fonctionnalités :
 
 from __future__ import annotations
 
+import ctypes
+import glob
 import json
+import os
 import re
+import site
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -198,6 +203,60 @@ def synchroniser_dialogues_depuis_txt(
     return updated_dialogues, nb_completes, nb_vides
 
 
+def _preparer_cuda12_pour_whisper() -> bool:
+    """Garantit que libcublas.so.12 est accessible pour faster-whisper/ctranslate2 (ex. Colab CUDA 13)."""
+    if sys.platform != "linux":
+        return True
+
+    def _can_load() -> bool:
+        try:
+            ctypes.CDLL("libcublas.so.12")
+            return True
+        except OSError:
+            return False
+
+    if _can_load():
+        return True
+
+    def _find_nvidia_lib_dirs() -> List[str]:
+        dirs = []
+        for sp in site.getsitepackages():
+            dirs.extend(glob.glob(os.path.join(sp, "nvidia", "*", "lib")))
+        return sorted(set(dirs))
+
+    lib_dirs = _find_nvidia_lib_dirs()
+    has_cublas12 = any(os.path.isfile(os.path.join(d, "libcublas.so.12")) for d in lib_dirs)
+
+    if not has_cublas12:
+        try:
+            print("📦 Installation des librairies CUDA 12 pour faster-whisper...")
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "-q", "nvidia-cublas-cu12", "nvidia-cudnn-cu12"]
+            )
+            lib_dirs = _find_nvidia_lib_dirs()
+        except Exception as e:
+            print(f"⚠️ Installation CUDA 12 impossible ({e}).")
+
+    if lib_dirs:
+        try:
+            with open("/etc/ld.so.conf.d/nvidia-cu12.conf", "w", encoding="utf-8") as f:
+                f.write("\n".join(lib_dirs) + "\n")
+            subprocess.run(["ldconfig"], check=False)
+        except OSError:
+            pass
+
+        for lib_name in ("libcublasLt.so.12", "libcublas.so.12", "libcudnn.so.9"):
+            for d in lib_dirs:
+                lib_path = os.path.join(d, lib_name)
+                if os.path.isfile(lib_path):
+                    try:
+                        ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
+                    except OSError:
+                        pass
+
+    return _can_load()
+
+
 class TranscripteurTraducteur:
     """
     Gère la transcription audio (Faster-Whisper) et la traduction (manuelle ou automatique).
@@ -212,15 +271,24 @@ class TranscripteurTraducteur:
         source_lang: str = config.SOURCE_LANGUAGE,
         target_lang: str = config.TARGET_LANGUAGE,
     ):
+        self.whisper_model_size = whisper_model_size
         self.device = device
         self.source_lang = source_lang
         self.target_lang = target_lang
 
-        print("Chargement du modèle de transcription Faster-Whisper...")
+        whisper_device = device
+        whisper_compute = compute_type
+        if whisper_device == "cuda" and not _preparer_cuda12_pour_whisper():
+            print("⚠️ libcublas.so.12 indisponible pour Faster-Whisper, bascule Whisper sur CPU (int8).")
+            whisper_device = "cpu"
+            whisper_compute = "int8"
+
+        self.whisper_device = whisper_device
+        print(f"Chargement du modèle de transcription Faster-Whisper ({whisper_device})...")
         self.whisper = WhisperModel(
             whisper_model_size,
-            device=device,
-            compute_type=compute_type
+            device=whisper_device,
+            compute_type=whisper_compute
         )
         print("✓ Faster-Whisper chargé avec succès.")
 
@@ -250,16 +318,34 @@ class TranscripteurTraducteur:
         """
         lang_param = None if (not self.source_lang or self.source_lang.lower() == "auto") else self.source_lang
 
-        segments, info = self.whisper.transcribe(
-            str(audio_path),
-            language=lang_param,
-            beam_size=config.WHISPER_BEAM_SIZE,
-            vad_filter=True,
-            condition_on_previous_text=False,
-            vad_parameters={"min_silence_duration_ms": 350},
-        )
+        def _run_transcribe():
+            segments, info = self.whisper.transcribe(
+                str(audio_path),
+                language=lang_param,
+                beam_size=config.WHISPER_BEAM_SIZE,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                vad_parameters={"min_silence_duration_ms": 350},
+            )
+            texts = [segment.text.strip() for segment in segments if segment.text.strip()]
+            return texts, info
 
-        texts = [segment.text.strip() for segment in segments if segment.text.strip()]
+        try:
+            texts, info = _run_transcribe()
+        except RuntimeError as exc:
+            err_msg = str(exc).lower()
+            if self.whisper_device == "cuda" and ("libcublas" in err_msg or "cudnn" in err_msg):
+                print("⚠️ Erreur CUDA 12 Faster-Whisper, bascule automatique de Whisper sur CPU (int8)...")
+                self.whisper_device = "cpu"
+                self.whisper = WhisperModel(
+                    self.whisper_model_size,
+                    device="cpu",
+                    compute_type="int8"
+                )
+                texts, info = _run_transcribe()
+            else:
+                raise
+
         detected_lang = getattr(info, "language", self.source_lang or "inconnu")
         return " ".join(texts).strip(), detected_lang
 
