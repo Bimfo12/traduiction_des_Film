@@ -25,6 +25,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
 from faster_whisper import WhisperModel
 
+# Patch de compatibilité PyAV >= 19 (metadata_errors supprimé de av.open)
+try:
+    import av
+    if not getattr(av.open, "_is_patched", False):
+        _orig_av_open = av.open
+
+        def _patched_av_open(*args, **kwargs):
+            try:
+                return _orig_av_open(*args, **kwargs)
+            except TypeError as exc:
+                if "metadata_errors" in str(exc):
+                    kwargs.pop("metadata_errors", None)
+                    return _orig_av_open(*args, **kwargs)
+                raise
+
+        _patched_av_open._is_patched = True
+        av.open = _patched_av_open
+except ImportError:
+    pass
+
 import config
 
 

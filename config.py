@@ -48,8 +48,8 @@ MIN_SEGMENT_SECONDS = 0.70
 # Langue source de la vidéo : "auto" (détecte automatiquement le français ou l'anglais), ou "fr", "en"
 SOURCE_LANGUAGE = "auto"
 
-# Langue cible : Malgache ("mg")
-TARGET_LANGUAGE = "mg"
+# Langue cible : Français ("fr")
+TARGET_LANGUAGE = "fr"
 
 # Mode de traduction manuelle : si True, génère le fichier texte avec les répliques
 # malgaches laissées vides afin que l'utilisateur puisse les compléter manuellement.
