@@ -53,7 +53,8 @@ TARGET_LANGUAGE = "fr"
 
 # Mode de traduction manuelle : si True, génère le fichier texte avec les répliques
 # malgaches laissées vides afin que l'utilisateur puisse les compléter manuellement.
-MANUAL_TRANSLATION = True
+# Si False, traduit automatiquement les dialogues en français (TARGET_LANGUAGE).
+MANUAL_TRANSLATION = False
 DIALOGUES_MALGACHE_TXT = "dialogues_malgache.txt"
 
 # Modèle Whisper ("tiny", "base", "small", "medium", "large-v3")

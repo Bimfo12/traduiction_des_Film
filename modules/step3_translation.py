@@ -228,7 +228,7 @@ class TranscripteurTraducteur:
         self.tokenizer = None
 
         # Modèle MarianMT uniquement si traduction automatique demandée vers le français
-        if not getattr(config, "MANUAL_TRANSLATION", True) and target_lang == "fr":
+        if not getattr(config, "MANUAL_TRANSLATION", False) and target_lang == "fr":
             try:
                 from transformers import MarianMTModel, MarianTokenizer
                 print(f"Chargement du modèle de traduction automatique MarianMT ({translation_model_name})...")
@@ -305,17 +305,26 @@ def transcrire_et_traduire(
     json_path = output_dir / "dialogues_traduits.json"
     txt_path = output_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
 
+    manual_mode = getattr(config, "MANUAL_TRANSLATION", False)
+
     print("=" * 60)
-    print("📝 ÉTAPE 3 : TRANSCRIPTION & PRÉPARATION DE LA TRADUCTION MALGACHE")
-    print("=" * 60)
-    print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
-    print(f"Langue cible           : Malgache ({target_lang})")
-    print(f"Mode de traduction     : Manuel (paroles en malgache laissées vides à compléter)")
+    if manual_mode:
+        print("📝 ÉTAPE 3 : TRANSCRIPTION & PRÉPARATION DE LA TRADUCTION MALGACHE")
+        print("=" * 60)
+        print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
+        print(f"Langue cible           : Malgache ({target_lang})")
+        print("Mode de traduction     : Manuel (paroles en malgache laissées vides à compléter)")
+    else:
+        print("📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION AUTOMATIQUE EN FRANÇAIS")
+        print("=" * 60)
+        print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
+        print(f"Langue cible           : Français ({target_lang})")
+        print(f"Mode de traduction     : Automatique ({getattr(config, 'TRANSLATION_MODEL', 'MarianMT')})")
     print(f"Segments à traiter     : {len(segments_data)}")
 
-    # Vérifier s'il existe déjà un travail en cours dans le fichier texte pour ne pas l'écraser
+    # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
     existing_mg_texts: Dict[int, str] = {}
-    if txt_path.is_file():
+    if manual_mode and txt_path.is_file():
         try:
             prev_dialogues, _, _ = synchroniser_dialogues_depuis_txt(txt_path)
             for d in prev_dialogues:
@@ -354,12 +363,20 @@ def transcrire_et_traduire(
 
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
-        # 2. Texte malgache : récupère l'existant s'il y a déjà une saisie, sinon vide
-        malgache_text = existing_mg_texts.get(idx, "")
-        if malgache_text:
-            print(f"  🇲🇬 [MG déjà renseigné] : \"{malgache_text}\"")
+        # 2. Traduction automatique en français OU mode manuel
+        if manual_mode:
+            target_text = existing_mg_texts.get(idx, "")
+            if target_text:
+                print(f"  🇲🇬 [MG déjà renseigné] : \"{target_text}\"")
+            else:
+                print(f"  🇲🇬 [MG laissé vide] : (à compléter dans {txt_path.name})")
         else:
-            print(f"  🇲🇬 [MG laissé vide] : (à compléter dans {txt_path.name})")
+            if lang_detected and lang_detected.lower().startswith("fr"):
+                target_text = original_text
+                print(f"  🇫🇷 [FR déjà en français] : \"{target_text}\"")
+            else:
+                target_text = trans_engine.traduire_texte(original_text) or original_text
+                print(f"  🇫🇷 [FR traduit] : \"{target_text}\"")
 
         dialogues.append({
             "index": idx,
@@ -369,31 +386,35 @@ def transcrire_et_traduire(
             "duration": duration,
             "audio_segment_original": audio_file,
             "original_text": original_text,
-            "malgache_text": malgache_text,
-            "target_text": malgache_text,
-            "french_text": malgache_text,  # Rétrocompatibilité
+            "malgache_text": target_text,
+            "target_text": target_text,
+            "french_text": target_text,
         })
 
-    # Sauvegarde des dialogues en JSON et en TXT
+    # Sauvegarde des dialogues en JSON (et en TXT si mode manuel)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(dialogues, f, ensure_ascii=False, indent=2)
 
-    generer_fichier_texte_malgache(dialogues, txt_path)
-
-    # Affichage des instructions pour l'utilisateur
-    print("\n" + "=" * 70)
-    print("✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE EN MALGACHE PRÊT !")
-    print("=" * 70)
-    print(f"📄 Fichier texte à compléter :")
-    print(f"   👉 {txt_path}")
-    print("\n📌 PROCÉDURE À SUIVRE :")
-    print("  1. Ouvrez le fichier ci-dessus avec votre éditeur de texte.")
-    print("  2. Pour chaque réplique, écrivez la traduction en malgache après 'MG: '.")
-    print("  3. Enregistrez les modifications du fichier.")
-    print("  4. Lancez ensuite la commande suivante dans le terminal pour continuer :")
-    print(f"     👉 python main.py <nom_de_la_video> --continuer")
-    print(f"     (ou : python pipeline.py <nom_de_la_video> --step 4)")
-    print("=" * 70 + "\n")
+    if manual_mode:
+        generer_fichier_texte_malgache(dialogues, txt_path)
+        print("\n" + "=" * 70)
+        print("✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE EN MALGACHE PRÊT !")
+        print("=" * 70)
+        print(f"📄 Fichier texte à compléter :")
+        print(f"   👉 {txt_path}")
+        print("\n📌 PROCÉDURE À SUIVRE :")
+        print("  1. Ouvrez le fichier ci-dessus avec votre éditeur de texte.")
+        print("  2. Pour chaque réplique, écrivez la traduction en malgache après 'MG: '.")
+        print("  3. Enregistrez les modifications du fichier.")
+        print("  4. Lancez ensuite la commande suivante dans le terminal pour continuer :")
+        print(f"     👉 python main.py <nom_de_la_video> --continuer")
+        print(f"     (ou : python pipeline.py <nom_de_la_video> --step 4)")
+        print("=" * 70 + "\n")
+    else:
+        print("\n" + "=" * 70)
+        print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en français !")
+        print(f"📄 Fichier JSON généré : {json_path}")
+        print("=" * 70 + "\n")
 
     return dialogues
 
