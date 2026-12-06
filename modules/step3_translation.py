@@ -65,6 +65,318 @@ def _estimer_duree_paroles(texte: str, caracteres_par_seconde: float = 14.0) -> 
     return max(0.30, len(propre) / caracteres_par_seconde)
 
 
+def _longueur_texte_effective(texte: str) -> int:
+    """
+    Mesure la longueur parlée effective d'un texte (caractères alphanumériques + espaces simples).
+    Retourne la longueur normalisée brute si aucune lettre/chiffre n'est présente.
+    """
+    if not texte:
+        return 0
+
+    normalise = " ".join(texte.split())
+    if not normalise:
+        return 0
+
+    propre = re.sub(r"\s+", " ", "".join(ch for ch in normalise if ch.isalnum() or ch.isspace())).strip()
+    return len(propre) if propre else len(normalise)
+
+
+def _est_traduction_valide(candidat: str, original: str, eos_trouve: bool = True) -> bool:
+    """Vérifie qu'une traduction candidate est complète et sans répétition anormale."""
+    candidat = (candidat or "").strip()
+    if not candidat or not eos_trouve:
+        return False
+
+    if any(ch.isalnum() for ch in original) and not any(ch.isalnum() for ch in candidat):
+        return False
+
+    # Écarte les boucles de répétition (ex: "je ne je ne je ne je ne")
+    if re.search(r"\b(\w+)(?:\s+\1){3,}", candidat.lower()) and not re.search(
+        r"\b(\w+)(?:\s+\1){3,}", original.lower()
+    ):
+        return False
+
+    return True
+
+
+def _decouper_phrases_longues(texte: str, tokenizer, max_tokens: int = 350) -> List[str]:
+    """Découpe un texte très long par phrases afin d'éviter toute troncature à 512 tokens."""
+    texte = (texte or "").strip()
+    if not texte:
+        return []
+
+    def _nb_tokens(chunk: str) -> int:
+        encoded = tokenizer([chunk], return_tensors="pt", padding=False, truncation=False)
+        input_ids = encoded["input_ids"]
+        return int(input_ids.shape[-1]) if hasattr(input_ids, "shape") else len(input_ids[0])
+
+    if _nb_tokens(texte) <= max_tokens:
+        return [texte]
+
+    phrases = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", texte) if p.strip()]
+    if len(phrases) <= 1:
+        return [texte]
+
+    morceaux: List[str] = []
+    courant = ""
+    for phrase in phrases:
+        candidat = f"{courant} {phrase}".strip() if courant else phrase
+        if courant and _nb_tokens(candidat) > max_tokens:
+            morceaux.append(courant)
+            courant = phrase
+        else:
+            courant = candidat
+    if courant:
+        morceaux.append(courant)
+
+    return morceaux
+
+
+def _extraire_candidats_generation(
+    outputs,
+    tokenizer,
+    max_length: int = 512,
+) -> List[Tuple[str, float, bool]]:
+    """Extrait (texte, score, eos_trouve) depuis le retour de model.generate()."""
+    sequences = outputs.sequences if hasattr(outputs, "sequences") else outputs
+    raw_scores = getattr(outputs, "sequences_scores", None)
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+
+    resultats: List[Tuple[str, float, bool]] = []
+    for idx, seq in enumerate(sequences):
+        seq_list = seq.tolist() if hasattr(seq, "tolist") else list(seq)
+        eos_trouve = len(seq_list) < max_length or (
+            eos_id is not None and eos_id != pad_id and int(eos_id) in seq_list[1:]
+        )
+        texte = tokenizer.decode(seq, skip_special_tokens=True).strip()
+        if raw_scores is not None:
+            score = float(raw_scores[idx].item() if hasattr(raw_scores[idx], "item") else raw_scores[idx])
+        else:
+            score = -float(idx)
+        resultats.append((texte, score, eos_trouve))
+
+    return resultats
+
+
+def _generer_candidats_marian(
+    model,
+    tokenizer,
+    text: str,
+    device,
+    num_beams: int,
+    length_penalty: float,
+    max_length: int = 512,
+) -> List[Tuple[str, float, bool]]:
+    """Génère plusieurs traductions candidates via beam search pour un length_penalty donné."""
+    inputs = tokenizer([text], return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+    inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
+
+    gen_kwargs = {
+        "max_length": max_length,
+        "num_beams": num_beams,
+        "num_return_sequences": num_beams,
+        "length_penalty": length_penalty,
+        "early_stopping": True,
+        "return_dict_in_generate": True,
+        "output_scores": True,
+    }
+
+    with torch.no_grad():
+        try:
+            outputs = model.generate(**inputs, **gen_kwargs)
+        except TypeError:
+            # Repli si un modèle/wrapper n'accepte pas tous les arguments étendus
+            outputs = model.generate(**inputs, max_length=max_length)
+
+    return _extraire_candidats_generation(outputs, tokenizer, max_length=max_length)
+
+
+def _enregistrer_passe_candidats(
+    stock: Dict[str, Dict],
+    bruts: List[Tuple[str, float, bool]],
+    original: str,
+    pass_penalty: float,
+) -> List[Dict]:
+    """Normalise les scores d'une passe de beam search et fusionne les candidats uniques."""
+    non_vides = [(txt, score, eos) for txt, score, eos in bruts if txt]
+    if not non_vides:
+        return []
+
+    best_score = max(score for _, score, _ in non_vides)
+    scale = max(abs(best_score), 1.0)
+    entrees_passe: List[Dict] = []
+
+    for txt, score, eos in non_vides:
+        cand_len = _longueur_texte_effective(txt)
+        norm_quality_loss = max(0.0, (best_score - score) / scale)
+        valide = _est_traduction_valide(txt, original, eos_trouve=eos)
+        entree = {
+            "text": txt,
+            "length": cand_len,
+            "norm_quality_loss": norm_quality_loss,
+            "pass_penalty": pass_penalty,
+            "valid": valide,
+        }
+        entrees_passe.append(entree)
+
+        precedent = stock.get(txt)
+        score_courant = norm_quality_loss + pass_penalty
+        if precedent is None or (entree["valid"] and not precedent["valid"]) or (
+            entree["valid"] == precedent["valid"]
+            and score_courant < precedent["norm_quality_loss"] + precedent["pass_penalty"]
+        ):
+            stock[txt] = entree
+
+    return entrees_passe
+
+
+def _selectionner_meilleur_candidat(
+    candidats: List[Dict],
+    orig_len: int,
+    quality_weight: float = 0.35,
+) -> str:
+    """Choisit le candidat combinant proximité de longueur et qualité linguistique."""
+    if not candidats:
+        return ""
+
+    valides = [c for c in candidats if c["valid"]]
+    pool = valides if valides else candidats
+
+    denom = max(orig_len, 8)
+
+    def _cout(c: Dict) -> Tuple[float, float]:
+        length_err = abs(c["length"] - orig_len) / denom
+        cout_total = length_err + quality_weight * c["norm_quality_loss"] + c["pass_penalty"]
+        # En cas d'égalité stricte, préfère la formulation légèrement plus compacte pour le doublage
+        return (cout_total, float(c["length"]))
+
+    meilleur = min(pool, key=_cout)
+    return meilleur["text"]
+
+
+def traduire_texte_longueur_proche(
+    text: str,
+    tokenizer,
+    model,
+    device=None,
+    match_length: bool = True,
+    tolerance: float = 0.15,
+    num_beams: int = 6,
+    quality_weight: float = 0.35,
+    max_length: int = 512,
+) -> str:
+    """
+    Traduit un texte avec MarianMT en sélectionnant une traduction complète et naturelle
+    dont la longueur est la plus proche possible de celle du texte original.
+    """
+    if not text or not text.strip() or model is None or tokenizer is None:
+        return ""
+
+    if device is None:
+        try:
+            device = next(model.parameters()).device
+        except Exception:
+            device = torch.device("cpu")
+
+    morceaux = _decouper_phrases_longues(text, tokenizer, max_tokens=350)
+    if len(morceaux) > 1:
+        traduits = [
+            traduire_texte_longueur_proche(
+                morceau,
+                tokenizer=tokenizer,
+                model=model,
+                device=device,
+                match_length=match_length,
+                tolerance=tolerance,
+                num_beams=num_beams,
+                quality_weight=quality_weight,
+                max_length=max_length,
+            )
+            for morceau in morceaux
+        ]
+        return " ".join(t for t in traduits if t).strip()
+
+    texte_propre = morceaux[0]
+
+    if not match_length or num_beams <= 1:
+        inputs = tokenizer([texte_propre], return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+        inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
+        with torch.no_grad():
+            translated = model.generate(**inputs, max_length=max_length)
+        seq = translated.sequences[0] if hasattr(translated, "sequences") else translated[0]
+        return tokenizer.decode(seq, skip_special_tokens=True).strip()
+
+    orig_len = _longueur_texte_effective(texte_propre)
+    lower_bound = orig_len * (1.0 - tolerance)
+    upper_bound = orig_len * (1.0 + tolerance)
+
+    def _dans_tolerance(entrees: List[Dict]) -> bool:
+        for e in entrees:
+            if not e["valid"] or e["norm_quality_loss"] > 0.45:
+                continue
+            if lower_bound <= e["length"] <= upper_bound or abs(e["length"] - orig_len) <= 2:
+                return True
+        return False
+
+    stock: Dict[str, Dict] = {}
+
+    # Passe 1 : léger biais de concision (le français étant souvent ~15-25 % plus long que l'anglais)
+    passe1 = _enregistrer_passe_candidats(
+        stock,
+        _generer_candidats_marian(
+            model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=0.6, max_length=max_length
+        ),
+        original=texte_propre,
+        pass_penalty=0.0,
+    )
+
+    if passe1 and not _dans_tolerance(passe1):
+        valides_p1 = [e for e in passe1 if e["valid"]] or passe1
+        min_len = min(e["length"] for e in valides_p1)
+        max_len = max(e["length"] for e in valides_p1)
+
+        if min_len > upper_bound:
+            # Passe 2 : encourage des formulations plus courtes et idiomatiques
+            passe2 = _enregistrer_passe_candidats(
+                stock,
+                _generer_candidats_marian(
+                    model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=-0.2, max_length=max_length
+                ),
+                original=texte_propre,
+                pass_penalty=0.04,
+            )
+            valides_p2 = [e for e in passe2 if e["valid"]] or passe2
+            min_len_p2 = min((e["length"] for e in valides_p2), default=min_len)
+            if not _dans_tolerance(passe2) and min_len_p2 > orig_len * (1.0 + tolerance + 0.10):
+                # Passe 3 : recherche encore plus compacte si toutes les variantes restent nettement trop longues
+                _enregistrer_passe_candidats(
+                    stock,
+                    _generer_candidats_marian(
+                        model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=-0.6, max_length=max_length
+                    ),
+                    original=texte_propre,
+                    pass_penalty=0.08,
+                )
+        elif max_len < lower_bound:
+            # Passe 2 : encourage une traduction un peu plus étoffée si elle est trop courte
+            _enregistrer_passe_candidats(
+                stock,
+                _generer_candidats_marian(
+                    model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=1.4, max_length=max_length
+                ),
+                original=texte_propre,
+                pass_penalty=0.04,
+            )
+
+    return _selectionner_meilleur_candidat(
+        list(stock.values()),
+        orig_len=orig_len,
+        quality_weight=quality_weight,
+    )
+
+
 def generer_fichier_texte_malgache(dialogues: List[Dict], txt_path: Path) -> Path:
     """
     Génère un fichier texte propre et lisible pour la traduction en malgache.
@@ -351,19 +663,22 @@ class TranscripteurTraducteur:
 
     def traduire_texte(self, text: str) -> str:
         """
-        Traduit automatiquement avec MarianMT si configuré, sinon retourne une chaîne vide.
+        Traduit automatiquement avec MarianMT en privilégiant une longueur proche
+        du texte original, ou retourne une chaîne vide si indisponible.
         """
         if not text or not text.strip() or self.translator is None or self.tokenizer is None:
             return ""
 
-        inputs = self.tokenizer([text], return_tensors="pt", padding=True, truncation=True, max_length=512)
-        inputs = {key: value.to(self.torch_device) for key, value in inputs.items()}
-
-        with torch.no_grad():
-            translated = self.translator.generate(**inputs, max_length=512)
-
-        result = self.tokenizer.decode(translated[0], skip_special_tokens=True)
-        return result.strip()
+        return traduire_texte_longueur_proche(
+            text=text,
+            tokenizer=self.tokenizer,
+            model=self.translator,
+            device=self.torch_device,
+            match_length=getattr(config, "TRANSLATION_MATCH_LENGTH", True),
+            tolerance=float(getattr(config, "TRANSLATION_LENGTH_TOLERANCE", 0.15)),
+            num_beams=int(getattr(config, "TRANSLATION_NUM_BEAMS", 6)),
+            quality_weight=float(getattr(config, "TRANSLATION_LENGTH_QUALITY_WEIGHT", 0.35)),
+        )
 
 
 def transcrire_et_traduire(
@@ -462,7 +777,13 @@ def transcrire_et_traduire(
                 print(f"  🇫🇷 [FR déjà en français] : \"{target_text}\"")
             else:
                 target_text = trans_engine.traduire_texte(original_text) or original_text
-                print(f"  🇫🇷 [FR traduit] : \"{target_text}\"")
+                orig_len = _longueur_texte_effective(original_text)
+                target_len = _longueur_texte_effective(target_text)
+                ratio = (target_len / orig_len) if orig_len > 0 else 1.0
+                print(
+                    f"  🇫🇷 [FR traduit] ({orig_len} → {target_len} car., {ratio:.2f}x) : "
+                    f"\"{target_text}\""
+                )
 
         dialogues.append({
             "index": idx,

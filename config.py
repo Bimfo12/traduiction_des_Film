@@ -65,6 +65,12 @@ WHISPER_BEAM_SIZE = 5
 # Modèle de traduction automatique (optionnel, utilisé uniquement si MANUAL_TRANSLATION est False)
 TRANSLATION_MODEL = "Helsinki-NLP/opus-mt-en-fr"
 
+# Contrôle de longueur de la traduction (pour garder une longueur proche du texte original)
+TRANSLATION_MATCH_LENGTH = True
+TRANSLATION_LENGTH_TOLERANCE = 0.15  # Tolérance cible (±15 % par rapport au texte original)
+TRANSLATION_NUM_BEAMS = 6
+TRANSLATION_LENGTH_QUALITY_WEIGHT = 0.35
+
 # ---------------------------------------------------------------------------
 # Étape 4 : Synthèse vocale & Clonage de Voix
 # ---------------------------------------------------------------------------
