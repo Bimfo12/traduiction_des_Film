@@ -9,6 +9,7 @@ Basé sur clonnage-vocal/clonnage-vocal.py avec les améliorations suivantes :
 """
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -25,27 +26,125 @@ import torch
 import torchaudio
 from pydub import AudioSegment
 
-# ---------------------------------------------------------------------------
-# Patch de sécurité pour torchaudio.load (évite l'erreur torchcodec / libnvrtc.so.13)
-# ---------------------------------------------------------------------------
-_orig_torchaudio_load = torchaudio.load
-
-def _safe_torchaudio_load(filepath, *args, **kwargs):
-    try:
-        data, sr = sf.read(str(filepath), dtype="float32")
-        waveform = torch.from_numpy(data)
-        if waveform.ndim == 1:
-            waveform = waveform.unsqueeze(0)
-        else:
-            waveform = waveform.transpose(0, 1)
-        return waveform, sr
-    except Exception:
-        return _orig_torchaudio_load(filepath, *args, **kwargs)
-
-torchaudio.load = _safe_torchaudio_load
-
-from TTS.api import TTS
 import config
+
+_ORIG_TORCHAUDIO_LOAD = torchaudio.load
+
+
+def install_torchaudio_patch() -> None:
+    """Patch de sécurité pour torchaudio.load (évite l'erreur torchcodec / libnvrtc.so.13)."""
+    if getattr(torchaudio.load, "_is_safe_patched", False):
+        return
+
+    def _safe_torchaudio_load(filepath, *args, **kwargs):
+        try:
+            data, sr = sf.read(str(filepath), dtype="float32")
+            waveform = torch.from_numpy(data)
+            if waveform.ndim == 1:
+                waveform = waveform.unsqueeze(0)
+            else:
+                waveform = waveform.transpose(0, 1)
+            return waveform, sr
+        except Exception:
+            return _ORIG_TORCHAUDIO_LOAD(filepath, *args, **kwargs)
+
+    _safe_torchaudio_load._is_safe_patched = True
+    torchaudio.load = _safe_torchaudio_load
+
+
+def patch_xtts_transformers_compat() -> None:
+    """
+    Applique les correctifs de compatibilité entre coqui-tts (XTTS v2) et
+    transformers >= 5.x (notamment le renommage past_key_values -> cache
+    introduit dans transformers 5.24+ qui provoque
+    "'NoneType' object has no attribute 'get_seq_length'").
+    """
+    import transformers
+    import transformers.pytorch_utils as _pt_utils
+
+    # transformers >= 5.1 a supprimé isin_mps_friendly utilisé par certaines versions de TTS
+    if not hasattr(_pt_utils, "isin_mps_friendly"):
+        def _isin_mps_friendly(elements: torch.Tensor, test_elements: torch.Tensor | int) -> torch.Tensor:
+            if not torch.is_tensor(test_elements):
+                test_elements = torch.tensor(test_elements, device=elements.device, dtype=elements.dtype)
+            return torch.isin(elements, test_elements)
+
+        _pt_utils.isin_mps_friendly = _isin_mps_friendly
+
+    try:
+        major_version = int(str(transformers.__version__).split(".", 1)[0])
+    except (ValueError, IndexError):
+        major_version = 0
+
+    if major_version < 5:
+        return
+
+    print(
+        f"⚠️ transformers {transformers.__version__} détecté (>= 5.0) : "
+        "application du patch de compatibilité XTTS (cache / past_key_values). "
+        "Pour une compatibilité optimale, utilisez transformers<5.0.0."
+    )
+
+    try:
+        from TTS.tts.layers.xtts.gpt_inference import GPT2InferenceModel
+    except Exception:
+        return
+
+    if getattr(GPT2InferenceModel, "_xtts_v5_patched", False):
+        return
+
+    orig_prepare = GPT2InferenceModel.prepare_inputs_for_generation
+
+    @functools.wraps(orig_prepare)
+    def _patched_prepare(self, input_ids, past_key_values=None, **kwargs):
+        cache_obj = kwargs.pop("cache", None)
+        if past_key_values is None and cache_obj is not None:
+            past_key_values = cache_obj
+
+        try:
+            model_inputs = orig_prepare(self, input_ids, past_key_values=past_key_values, **kwargs)
+        except AttributeError as exc:
+            if "get_seq_length" in str(exc) and past_key_values is None:
+                from transformers import DynamicCache
+                past_key_values = DynamicCache()
+                model_inputs = orig_prepare(self, input_ids, past_key_values=past_key_values, **kwargs)
+            else:
+                raise
+
+        if isinstance(model_inputs, dict):
+            pkv = model_inputs.get("past_key_values")
+            if pkv is not None and "cache" not in model_inputs:
+                model_inputs["cache"] = pkv
+        return model_inputs
+
+    GPT2InferenceModel.prepare_inputs_for_generation = _patched_prepare
+
+    orig_forward = GPT2InferenceModel.forward
+
+    @functools.wraps(orig_forward)
+    def _patched_forward(self, *args, past_key_values=None, **kwargs):
+        cache_arg = kwargs.pop("cache", None)
+        if past_key_values is None and cache_arg is not None:
+            past_key_values = cache_arg
+
+        use_cache = kwargs.get("use_cache", getattr(getattr(self, "config", None), "use_cache", True))
+        if past_key_values is None and use_cache:
+            from transformers import DynamicCache
+            past_key_values = DynamicCache()
+
+        outputs = orig_forward(self, *args, past_key_values=past_key_values, **kwargs)
+
+        if hasattr(outputs, "past_key_values") and getattr(outputs, "past_key_values", None) is None:
+            outputs.past_key_values = getattr(outputs, "cache", None) or past_key_values
+        if hasattr(outputs, "cache") and getattr(outputs, "cache", None) is None:
+            outputs.cache = getattr(outputs, "past_key_values", None) or past_key_values
+        return outputs
+
+    GPT2InferenceModel.forward = _patched_forward
+    GPT2InferenceModel._xtts_v5_patched = True
+
+
+install_torchaudio_patch()
 
 
 class CloneurVocalActeur:
@@ -71,6 +170,9 @@ class CloneurVocalActeur:
         print(f"Dossier des segments: {self.segments_dir}")
 
         print("Chargement du modèle XTTS v2 en mémoire...")
+        patch_xtts_transformers_compat()
+        from TTS.api import TTS
+        patch_xtts_transformers_compat()
         self.tts = TTS(
             model_name=self.model_name,
             progress_bar=False,

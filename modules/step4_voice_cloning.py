@@ -17,29 +17,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import soundfile as sf
 import torch
-import torchaudio
 from pydub import AudioSegment
 from gtts import gTTS
 
 import config
+from clonnage_vocal import install_torchaudio_patch, patch_xtts_transformers_compat
 from pydub.silence import detect_nonsilent
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
-_original_torchaudio_load = torchaudio.load
-
-def _safe_torchaudio_load(filepath, *args, **kwargs):
-    try:
-        data, sr = sf.read(str(filepath), dtype="float32")
-        waveform = torch.from_numpy(data)
-        if waveform.ndim == 1:
-            waveform = waveform.unsqueeze(0)
-        else:
-            waveform = waveform.transpose(0, 1)
-        return waveform, sr
-    except Exception:
-        return _original_torchaudio_load(filepath, *args, **kwargs)
-
-torchaudio.load = _safe_torchaudio_load
+install_torchaudio_patch()
 
 
 class VoiceManager:
@@ -77,7 +63,9 @@ class VoiceManager:
             except Exception as e:
                 print(f"⚠️ Échec chargement CloneurVocalActeur ({e}), tentative TTS directe...")
                 try:
+                    patch_xtts_transformers_compat()
                     from TTS.api import TTS
+                    patch_xtts_transformers_compat()
                     self.xtts = TTS(
                         model_name=model_name,
                         progress_bar=False,
@@ -153,8 +141,11 @@ class VoiceManager:
                     )
                     return output_path
                 except Exception as e:
+                    hint = ""
+                    if "get_seq_length" in str(e):
+                        hint = " (incompatibilité transformers >= 5.x : installez 'transformers>=4.43.0,<5.0.0' et redémarrez le runtime)"
                     raise RuntimeError(
-                        f"Échec du clonage XTTS pour {speaker} : {e}"
+                        f"Échec du clonage XTTS pour {speaker} : {e}{hint}"
                     ) from e
 
             raise RuntimeError(
@@ -551,6 +542,13 @@ def generer_doublage(
             print(f"  ❌ Erreur génération réplique {idx} ({speaker}): {e}")
 
     # 3. Réassemblage de la piste globale synchronisée (stricte sans chevauchement)
+    if total > 0 and len(dubbed_segments) == 0:
+        raise RuntimeError(
+            "Aucune réplique n'a pu être synthétisée (0/"
+            f"{total}). Vérifiez l'erreur ci-dessus "
+            "(si 'get_seq_length' apparaît avec XTTS, installez \"transformers>=4.43.0,<5.0.0\" puis redémarrez le runtime)."
+        )
+
     print(f"\nAssemblage final de la piste audio française ({len(dubbed_segments)} répliques assemblées)...")
     final_audio = AudioSegment.silent(duration=total_duration_ms, frame_rate=24000)
 
