@@ -217,8 +217,10 @@ def parse_args():
     )
     parser.add_argument(
         "video",
+        nargs="?",
         type=str,
-        help="Chemin du fichier vidéo à traduire (ex: film.mp4)"
+        default=str(config.BASE_DIR / "video3.mp4"),
+        help="Chemin du fichier vidéo à traduire (défaut: video3.mp4)"
     )
     parser.add_argument(
         "-o", "--output",

@@ -3,8 +3,9 @@
 Point d'entrée principal pour la traduction et le doublage de film entier.
 
 Exemples d'utilisation :
-    python main.py video.mp4
-    python main.py video.mp4 --output film_francais.mp4
+    python main.py
+    python main.py video3.mp4
+    python main.py video3.mp4 --output output/video3_VF.mp4
     python main.py --help
 """
 
@@ -12,19 +13,22 @@ import sys
 from pathlib import Path
 from pipeline import FilmTranslationPipeline, parse_args
 
+DEFAULT_VIDEO_PATH = Path(__file__).resolve().parent / "video3.mp4"
+
 
 def main():
-    # Si aucun argument n'est fourni, inviter l'utilisateur
+    # Si aucun argument n'est fourni, inviter l'utilisateur (avec video3.mp4 par défaut)
     if len(sys.argv) == 1:
         print("=" * 70)
         print("🎬 SYSTÈME DE TRADUCTION ET DOUBLAGE VOCAL DE FILMS (VF)")
         print("=" * 70)
-        video_input = input("Entrez le chemin du fichier vidéo à traduire : ").strip()
-        if not video_input:
-            print("❌ Aucun fichier fourni. Arrêt du programme.")
+        video_input = input(
+            f"Entrez le chemin du fichier vidéo à traduire (défaut: {DEFAULT_VIDEO_PATH.name}) : "
+        ).strip()
+        video_path = Path(video_input) if video_input else DEFAULT_VIDEO_PATH
+        if not video_path.is_file():
+            print(f"❌ Fichier vidéo introuvable : {video_path}")
             sys.exit(1)
-
-        video_path = Path(video_input)
         pipeline = FilmTranslationPipeline(video_path=video_path)
 
         start_step = 1
