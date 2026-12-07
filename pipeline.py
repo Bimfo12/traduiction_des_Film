@@ -24,9 +24,12 @@ from modules import (
     separer_voix_musique,
     mixer_musique_et_voix,
     separer_acteurs,
+    fractionner_video_et_musique,
     transcrire_et_traduire,
     generer_doublage,
+    generer_doublage_par_segments,
     fusionner_video_audio,
+    concatener_segments_video,
 )
 
 
@@ -77,6 +80,8 @@ class FilmTranslationPipeline:
         self.segments_json = self.work_dir / "segments_info.json"
         self.speakers_json = self.work_dir / "speakers_info.json"
         self.dialogues_json = self.work_dir / "dialogues_traduits.json"
+        self.timeline_manifest = self.work_dir / "timeline_manifest.json"
+        self.assembled_manifest = self.work_dir / "assembled_manifest.json"
         self.french_voices_only = self.work_dir / "french_voices_only.wav"
         self.dubbed_audio = self.work_dir / "film_francais.wav"
 
@@ -85,12 +90,15 @@ class FilmTranslationPipeline:
         print("\n" + "=" * 80)
         print("🚀 DÉMARRAGE DU PIPELINE DE TRADUCTION DE FILM COMPLET")
         print("=" * 80)
+        sync_mode = getattr(config, "SEGMENT_SYNC_MODE", "stretch_media")
+
         print(f"🎬 Vidéo source         : {self.video_path}")
         print(f"📁 Dossier de travail    : {self.work_dir}")
         print(f"🎯 Vidéo de sortie      : {self.output_video_path}")
         print(f"⚙️ Périphérique         : {self.device}")
         print(f"🎙️ Moteur TTS           : {self.tts_engine.upper()}")
         print(f"🎵 Conserver la musique : {'OUI (Demucs)' if self.preserve_music else 'NON'}")
+        print(f"🧩 Synchronisation      : {sync_mode}")
         print(f"Étape de départ         : Étape {start_step}")
         print("=" * 80 + "\n")
 
@@ -145,7 +153,24 @@ class FilmTranslationPipeline:
                 speaker_references = json.load(f)["references"]
 
         # ----------------------------------------------------
-        # Étape 3 : Transcription & Traduction
+        # Étape 2b : Fractionnement Vidéo (image) & Musique par segment
+        # ----------------------------------------------------
+        if sync_mode == "stretch_media":
+            if start_step <= 2 or not self.timeline_manifest.exists():
+                print("\n>>> FRACTIONNEMENT VIDÉO & MUSIQUE PAR SEGMENT...")
+                instr_source = self.instrumental_audio if (self.preserve_music and self.instrumental_audio.exists()) else None
+                fractionner_video_et_musique(
+                    video_path=self.video_path,
+                    segments_data=segments_data,
+                    output_dir=self.work_dir,
+                    instrumental_audio_path=instr_source,
+                    force=(start_step <= 2),
+                )
+            else:
+                print(f"\n⏩ Fractionnement vidéo/musique ignoré (manifeste existant: {self.timeline_manifest})")
+
+        # ----------------------------------------------------
+        # Étape 3 : Transcription & Traduction (+ 1 fichier texte par segment)
         # ----------------------------------------------------
         if start_step <= 3 or not self.dialogues_json.exists():
             print("\n>>> LANCEMENT ÉTAPE 3/5...")
@@ -162,44 +187,62 @@ class FilmTranslationPipeline:
             with open(self.dialogues_json, "r", encoding="utf-8") as f:
                 dialogues = json.load(f)
 
-        # ----------------------------------------------------
-        # Étape 4 : Synthèse vocale & Assemblage de la voix VF
-        # ----------------------------------------------------
-        voice_track_target = self.french_voices_only if self.instrumental_audio.exists() else self.dubbed_audio
-        if start_step <= 4 or not voice_track_target.exists():
-            print("\n>>> LANCEMENT ÉTAPE 4/5...")
-            generer_doublage(
-                dialogues=dialogues,
-                speaker_references=speaker_references,
-                original_audio_path=self.extracted_audio,
-                output_dir=self.work_dir,
-                final_audio_path=voice_track_target,
-                engine=self.tts_engine
+        if sync_mode == "stretch_media":
+            # ------------------------------------------------
+            # Étape 4 : Synthèse XTTS (vitesse normale) & fusion par segment
+            # ------------------------------------------------
+            if start_step <= 4 or not self.assembled_manifest.exists():
+                print("\n>>> LANCEMENT ÉTAPE 4/5 (PAR SEGMENT)...")
+                generer_doublage_par_segments(
+                    dialogues=dialogues,
+                    speaker_references=speaker_references,
+                    output_dir=self.work_dir,
+                    engine=self.tts_engine,
+                )
+            else:
+                print(f"\n⏩ Étape 4 ignorée (manifeste existant: {self.assembled_manifest})")
+
+            # ------------------------------------------------
+            # Étape 5 : Assemblage ordonné des petites vidéos
+            # ------------------------------------------------
+            print("\n>>> LANCEMENT ÉTAPE 5/5 (CONCATÉNATION ORDONNÉE)...")
+            final_video = concatener_segments_video(
+                manifest_or_clips=self.assembled_manifest,
+                output_path=self.output_video_path,
             )
         else:
-            print(f"\n⏩ Étape 4 ignorée (fichier existant: {voice_track_target})")
+            # ------------------------------------------------
+            # Mode historique : piste audio globale
+            # ------------------------------------------------
+            voice_track_target = self.french_voices_only if self.instrumental_audio.exists() else self.dubbed_audio
+            if start_step <= 4 or not voice_track_target.exists():
+                print("\n>>> LANCEMENT ÉTAPE 4/5...")
+                generer_doublage(
+                    dialogues=dialogues,
+                    speaker_references=speaker_references,
+                    original_audio_path=self.extracted_audio,
+                    output_dir=self.work_dir,
+                    final_audio_path=voice_track_target,
+                    engine=self.tts_engine
+                )
+            else:
+                print(f"\n⏩ Étape 4 ignorée (fichier existant: {voice_track_target})")
 
-        # ----------------------------------------------------
-        # Étape 4b : Mixage Musique de Fond + Nouvelles Voix VF
-        # ----------------------------------------------------
-        if self.preserve_music and self.instrumental_audio.exists():
-            print("\n>>> MIXAGE DE LA MUSIQUE ORIGINALE AVEC LA VF...")
-            mixer_musique_et_voix(
-                instrumental_file=self.instrumental_audio,
-                voice_file=self.french_voices_only,
-                output_file=self.dubbed_audio,
-                original_audio_file=self.extracted_audio,
+            if self.preserve_music and self.instrumental_audio.exists():
+                print("\n>>> MIXAGE DE LA MUSIQUE ORIGINALE AVEC LA VF...")
+                mixer_musique_et_voix(
+                    instrumental_file=self.instrumental_audio,
+                    voice_file=self.french_voices_only,
+                    output_file=self.dubbed_audio,
+                    original_audio_file=self.extracted_audio,
+                )
+
+            print("\n>>> LANCEMENT ÉTAPE 5/5...")
+            final_video = fusionner_video_audio(
+                video_path=self.video_path,
+                audio_path=self.dubbed_audio,
+                output_path=self.output_video_path
             )
-
-        # ----------------------------------------------------
-        # Étape 5 : Fusion Vidéo + Bande Son Finale
-        # ----------------------------------------------------
-        print("\n>>> LANCEMENT ÉTAPE 5/5...")
-        final_video = fusionner_video_audio(
-            video_path=self.video_path,
-            audio_path=self.dubbed_audio,
-            output_path=self.output_video_path
-        )
 
         total_time = time.time() - start_time
         print("\n" + "=" * 80)

@@ -23,6 +23,7 @@ from gtts import gTTS
 import config
 from clonnage_vocal import install_torchaudio_patch, patch_xtts_transformers_compat
 from pydub.silence import detect_nonsilent
+from modules.segment_sync import assembler_segment_video_musique_voix, get_media_duration
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 install_torchaudio_patch()
@@ -604,6 +605,254 @@ def generer_doublage(
     final_audio.export(str(final_audio_path), format="wav")
     print(f"✅ Bande audio doublée en français prête : {final_audio_path}")
     return final_audio_path
+
+
+def _lire_texte_segment(
+    idx: int,
+    speaker: str,
+    texts_dir: Path,
+    dialog_entry: Dict | None = None,
+) -> str:
+    """
+    Récupère le texte traduit d'une réplique en priorité depuis son fichier texte individuel
+    (`texts/text_XXXXX_Vk.txt`), sinon depuis `dialogues_traduits.json`.
+    """
+    candidates = []
+    if dialog_entry and dialog_entry.get("text_file"):
+        candidates.append(Path(dialog_entry["text_file"]))
+    candidates.append(texts_dir / f"text_{idx:05d}_{speaker}.txt")
+
+    for path in candidates:
+        if path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+
+    if dialog_entry:
+        return (dialog_entry.get("french_text") or dialog_entry.get("target_text") or "").strip()
+    return ""
+
+
+def _synthetiser_voix_normale(
+    voice_manager: VoiceManager,
+    idx: int,
+    speaker: str,
+    text: str,
+    speaker_references: Dict[str, str],
+    fallback_audio: str | Path | None,
+    tts_dir: Path,
+    cloned_dir: Path,
+) -> Path:
+    """
+    Génère la voix XTTS/gTTS à sa vitesse NATURELLE (1.0x, sans accélération ni ralentissement),
+    en supprimant uniquement les silences aux extrémités.
+    """
+    raw_tts_file = tts_dir / f"tts_{idx:05d}_{speaker}_raw.wav"
+    normal_tts_file = tts_dir / f"tts_{idx:05d}_{speaker}.wav"
+    precloned_file = cloned_dir / f"cloned_{idx:05d}_{speaker}.wav"
+
+    seed = int.from_bytes(speaker.encode("utf-8"), "little") % 2147483647
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    source_file: Path | None = None
+    if config.REUSE_TTS_CACHE and precloned_file.is_file() and precloned_file.stat().st_size > 1000:
+        print(f"  ✨ Réutilisation du clonage existant : {precloned_file.name}")
+        source_file = precloned_file
+    elif config.REUSE_TTS_CACHE and raw_tts_file.is_file() and raw_tts_file.stat().st_size > 1000:
+        print(f"  ✨ Réutilisation de l'audio TTS existant : {raw_tts_file.name}")
+        source_file = raw_tts_file
+    else:
+        ref_segment = speaker_references.get(speaker) or fallback_audio
+        if not ref_segment:
+            raise RuntimeError(f"Aucune référence vocale disponible pour {speaker}.")
+
+        voice_manager.register_voice(speaker, ref_segment)
+        voice_manager.speak(
+            speaker=speaker,
+            text=text,
+            output_file=raw_tts_file,
+            language=config.TARGET_LANGUAGE,
+            reference_wav=ref_segment,
+        )
+        source_file = raw_tts_file
+
+    audio = AudioSegment.from_file(str(source_file))
+    audio = trim_edge_silence(audio, silence_thresh_offset=18, min_silence_len=100, keep_ms=40)
+    if len(audio) <= 0:
+        raise ValueError(f"Audio TTS vide après trim pour la réplique {idx}.")
+
+    audio.export(str(normal_tts_file), format="wav")
+    return normal_tts_file
+
+
+def generer_doublage_par_segments(
+    dialogues: List[Dict],
+    speaker_references: Dict[str, str],
+    output_dir: str | Path,
+    engine: str = config.TTS_ENGINE,
+    music_volume: float = 0.70,
+    voice_volume: float = 1.00,
+) -> Path:
+    """
+    Nouvelle étape 4 (segment par segment) :
+    - Récupère les segments vidéo, musique et fichiers texte individuels étape par étape.
+    - Génère la voix XTTS à vitesse normale (1.0x, ni accélérée ni ralentie).
+    - Fusionne chaque réplique avec sa vidéo (image) et sa musique respective :
+      * Si la traduction est plus longue -> étire l'image et la musique.
+      * Si la traduction est plus courte -> garde la durée normale du segment.
+    - Produit `assembled_manifest.json` ordonné pour l'assemblage final (Étape 5).
+    """
+    output_dir = Path(output_dir).resolve()
+    manifest_path = output_dir / "timeline_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Manifeste timeline introuvable : {manifest_path}. "
+            "Exécutez d'abord le fractionnement vidéo/musique."
+        )
+
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    entries = manifest.get("entries") or []
+    video_info = manifest.get("video_info") or {}
+    fps_str = str(video_info.get("fps_str") or "25/1")
+
+    texts_dir = output_dir / "texts"
+    tts_dir = output_dir / "tts"
+    cloned_dir = output_dir / "tts_cloned"
+    dubbed_seg_dir = output_dir / "dubbed_segments"
+    tts_dir.mkdir(parents=True, exist_ok=True)
+    dubbed_seg_dir.mkdir(parents=True, exist_ok=True)
+
+    dialog_by_index: Dict[int, Dict] = {int(d["index"]): d for d in dialogues}
+
+    print("=" * 60)
+    print("🎙️ ÉTAPE 4 : DOUBLAGE SEGMENT PAR SEGMENT (VOIX XTTS NORMALE)")
+    print("=" * 60)
+    print(f"Moteur TTS        : {engine.upper()} (vitesse 1.0x sans altération)")
+    print(f"Segments timeline : {len(entries)}")
+    print(f"Acteurs           : {len(speaker_references)}")
+
+    voice_manager = VoiceManager(
+        voices=speaker_references,
+        engine=engine,
+        gpu=config.USE_CUDA,
+        segments_dir=output_dir / "segments",
+    )
+
+    use_ducking = bool(getattr(config, "USE_DUCKING", True))
+    preset = str(getattr(config, "VIDEO_SEGMENT_PRESET", "fast"))
+    crf = int(getattr(config, "VIDEO_SEGMENT_CRF", 18))
+    bitrate = str(getattr(config, "AUDIO_BITRATE", "192k"))
+
+    assembled_entries: List[Dict] = []
+    dialogue_entries = [e for e in entries if e["kind"] == "dialogue"]
+    total_dialogues = len(dialogue_entries)
+    diag_counter = 0
+
+    for entry in entries:
+        order = int(entry["order"])
+        kind = entry["kind"]
+
+        if kind == "gap":
+            g_clip = Path(entry["clip_path"])
+            if not g_clip.is_file():
+                raise FileNotFoundError(f"Clip hors-dialogue introuvable : {g_clip}")
+            assembled_entries.append({
+                "order": order,
+                "kind": "gap",
+                "clip_path": str(g_clip),
+                "orig_duration": float(entry["duration"]),
+                "final_duration": float(entry["duration"]),
+            })
+            continue
+
+        diag_counter += 1
+        idx = int(entry["index"])
+        speaker = entry["speaker"]
+        orig_duration = float(entry["duration"])
+        v_seg = Path(entry.get("video_segment_path") or (output_dir / "video_segments" / f"video_{idx:05d}_{speaker}.mp4"))
+        m_seg = Path(entry.get("music_segment_path") or (output_dir / "music_segments" / f"music_{idx:05d}_{speaker}.wav"))
+        out_clip = dubbed_seg_dir / f"part_{order:05d}_seg_{idx:05d}_{speaker}.mp4"
+
+        dialog_entry = dialog_by_index.get(idx)
+        french_text = _lire_texte_segment(idx, speaker, texts_dir, dialog_entry)
+
+        print(f"\n[{diag_counter}/{total_dialogues}] Segment #{idx} ({speaker}, durée orig: {orig_duration:.2f}s)")
+        if french_text:
+            preview = f"{french_text[:80]}..." if len(french_text) > 80 else french_text
+            print(f"  📝 Texte FR : \"{preview}\"")
+        else:
+            print("  (Texte vide : conservation de l'image et de la musique originales)")
+
+        voice_wav: Path | None = None
+        if french_text:
+            try:
+                fallback_audio = (dialog_entry or {}).get("audio_segment_original") or entry.get("audio_path")
+                voice_wav = _synthetiser_voix_normale(
+                    voice_manager=voice_manager,
+                    idx=idx,
+                    speaker=speaker,
+                    text=french_text,
+                    speaker_references=speaker_references,
+                    fallback_audio=fallback_audio,
+                    tts_dir=tts_dir,
+                    cloned_dir=cloned_dir,
+                )
+                voice_dur = get_media_duration(voice_wav)
+                if voice_dur > orig_duration + 0.02:
+                    print(
+                        f"  ↔️ Voix XTTS ({voice_dur:.2f}s) > original ({orig_duration:.2f}s) : "
+                        f"étirement vidéo + musique à {voice_dur:.2f}s ({voice_dur / orig_duration:.2f}x)."
+                    )
+                else:
+                    print(
+                        f"  ✓ Voix XTTS ({voice_dur:.2f}s) ≤ original ({orig_duration:.2f}s) : "
+                        f"durée normale conservée ({orig_duration:.2f}s)."
+                    )
+            except Exception as e:
+                print(f"  ❌ Erreur synthèse réplique {idx} ({speaker}) : {e}. Conservation vidéo/musique originales.")
+                voice_wav = None
+
+        _, _, final_dur = assembler_segment_video_musique_voix(
+            video_segment_path=v_seg,
+            music_segment_path=m_seg,
+            voice_wav_path=voice_wav,
+            orig_duration=orig_duration,
+            output_clip_path=out_clip,
+            fps_str=fps_str,
+            music_volume=music_volume,
+            voice_volume=voice_volume,
+            use_ducking=use_ducking,
+            preset=preset,
+            crf=crf,
+            bitrate=bitrate,
+        )
+
+        assembled_entries.append({
+            "order": order,
+            "kind": "dialogue",
+            "index": idx,
+            "speaker": speaker,
+            "clip_path": str(out_clip),
+            "orig_duration": orig_duration,
+            "final_duration": final_dur,
+        })
+
+    assembled_manifest = {
+        "video_info": video_info,
+        "clips": sorted(assembled_entries, key=lambda c: int(c["order"])),
+    }
+    assembled_manifest_path = output_dir / "assembled_manifest.json"
+    with open(assembled_manifest_path, "w", encoding="utf-8") as f:
+        json.dump(assembled_manifest, f, ensure_ascii=False, indent=2)
+
+    print("\n" + "=" * 60)
+    print(f"✅ ÉTAPE 4 TERMINÉE : {len(assembled_entries)} petit(s) clip(s) vidéo prêt(s) !")
+    print(f"📁 Dossier clips : {dubbed_seg_dir}")
+    print(f"📄 Manifeste     : {assembled_manifest_path}")
+    print("=" * 60 + "\n")
+    return assembled_manifest_path
 
 
 if __name__ == "__main__":

@@ -131,6 +131,12 @@ XTTS_TEMPERATURE = 0.30
 # ---------------------------------------------------------------------------
 # Étape 5 : mode de synchronisation vidéo/audio
 # ---------------------------------------------------------------------------
-# "lock_video" (défaut) : la vidéo garde sa durée originale, l'audio est padded/trimé.
-# "match_audio" : ajuste la vitesse vidéo pour correspondre à la durée de l'audio VF.
+# "stretch_media" (nouveau mode par défaut) : fractionne vidéo + musique par
+# réplique, garde la voix XTTS à vitesse normale (1.0x), étire l'image et la
+# musique uniquement si la traduction est plus longue, puis concatène le tout.
+# "lock_video" : ancien mode global sans étirement segment par segment.
+SEGMENT_SYNC_MODE = "stretch_media"
 VIDEO_SYNC_MODE = "lock_video"
+VIDEO_SEGMENT_PRESET = "fast"
+VIDEO_SEGMENT_CRF = 18
+MIN_GAP_SEGMENT_SECONDS = 0.04

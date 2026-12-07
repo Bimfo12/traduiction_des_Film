@@ -743,6 +743,9 @@ def transcrire_et_traduire(
         target_lang=target_lang
     )
 
+    texts_dir = output_dir / "texts"
+    texts_dir.mkdir(parents=True, exist_ok=True)
+
     dialogues = []
     total = len(segments_data)
 
@@ -753,13 +756,15 @@ def transcrire_et_traduire(
         start = seg["start"]
         end = seg["end"]
         duration = seg["duration"]
+        seg_text_file = texts_dir / f"text_{idx:05d}_{speaker}.txt"
 
         print(f"\n[{i}/{total}] Réplique de {speaker} ({start:.2f}s -> {end:.2f}s, {duration:.2f}s)")
 
         # 1. Transcription Faster-Whisper
         original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
         if not original_text:
-            print("  (Aucune parole détectée, réplique ignorée)")
+            seg_text_file.write_text("", encoding="utf-8")
+            print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")
             continue
 
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
@@ -785,6 +790,9 @@ def transcrire_et_traduire(
                     f"\"{target_text}\""
                 )
 
+        # Un fichier texte dédié par segment audio à traduire (même nombre que les segments audio/vidéo/musique)
+        seg_text_file.write_text(target_text.strip(), encoding="utf-8")
+
         dialogues.append({
             "index": idx,
             "speaker": speaker,
@@ -792,6 +800,9 @@ def transcrire_et_traduire(
             "end": end,
             "duration": duration,
             "audio_segment_original": audio_file,
+            "video_segment_path": seg.get("video_segment_path"),
+            "music_segment_path": seg.get("music_segment_path"),
+            "text_file": str(seg_text_file),
             "original_text": original_text,
             "malgache_text": target_text,
             "target_text": target_text,
@@ -821,6 +832,7 @@ def transcrire_et_traduire(
         print("\n" + "=" * 70)
         print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en français !")
         print(f"📄 Fichier JSON généré : {json_path}")
+        print(f"📝 Fichiers texte individuels ({len(segments_data)}) : {texts_dir}")
         print("=" * 70 + "\n")
 
     return dialogues
