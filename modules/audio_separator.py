@@ -88,25 +88,36 @@ def separer_voix_musique(
     venv_python = config.BASE_DIR / "venv" / "bin" / "python"
     python_cmd = str(venv_python) if venv_python.exists() else sys.executable
 
-    demucs_launcher = (
-        "import sys, torch, torchaudio, soundfile as sf; "
-        "_orig_load, _orig_save = torchaudio.load, torchaudio.save; "
-        "def _sf_load(p, *a, **kw):\n"
-        "    try:\n"
-        "        d, sr = sf.read(str(p), dtype='float32', always_2d=True)\n"
-        "        return torch.from_numpy(d).T.contiguous(), int(sr)\n"
-        "    except Exception:\n"
-        "        return _orig_load(p, *a, **kw)\n"
-        "def _sf_save(p, src, sr, *a, **kw):\n"
-        "    try:\n"
-        "        arr = src.detach().cpu().numpy()\n"
-        "        if arr.ndim == 2: arr = arr.T\n"
-        "        sf.write(str(p), arr, int(sr), subtype='PCM_16')\n"
-        "    except Exception:\n"
-        "        _orig_save(p, src, sr, *a, **kw)\n"
-        "torchaudio.load, torchaudio.save = _sf_load, _sf_save; "
-        "from demucs.separate import main; sys.exit(main())"
-    )
+    demucs_launcher = r"""import sys
+import torch
+import torchaudio
+import soundfile as sf
+
+_orig_load = torchaudio.load
+_orig_save = torchaudio.save
+
+def _sf_load(p, *args, **kwargs):
+    try:
+        data, sample_rate = sf.read(str(p), dtype="float32", always_2d=True)
+        return torch.from_numpy(data).T.contiguous(), int(sample_rate)
+    except Exception:
+        return _orig_load(p, *args, **kwargs)
+
+def _sf_save(p, source, sample_rate, *args, **kwargs):
+    try:
+        data = source.detach().cpu().numpy()
+        if data.ndim == 2:
+            data = data.T
+        sf.write(str(p), data, int(sample_rate), subtype="PCM_16")
+    except Exception:
+        _orig_save(p, source, sample_rate, *args, **kwargs)
+
+torchaudio.load = _sf_load
+torchaudio.save = _sf_save
+
+from demucs.separate import main
+sys.exit(main())
+"""
 
     demucs_cmd = [
         python_cmd,
