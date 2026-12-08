@@ -368,6 +368,14 @@ def fractionner_video_et_musique(
     music_seg_dir.mkdir(parents=True, exist_ok=True)
     gap_seg_dir.mkdir(parents=True, exist_ok=True)
 
+    if force:
+        for old_f in video_seg_dir.glob("video_*.mp4"):
+            old_f.unlink(missing_ok=True)
+        for old_f in music_seg_dir.glob("music_*.wav"):
+            old_f.unlink(missing_ok=True)
+        for old_f in gap_seg_dir.glob("gap_*.mp4"):
+            old_f.unlink(missing_ok=True)
+
     video_info = probe_video_info(video_path)
     preset = str(getattr(config, "VIDEO_SEGMENT_PRESET", "fast"))
     crf = int(getattr(config, "VIDEO_SEGMENT_CRF", 18))

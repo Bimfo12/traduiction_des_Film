@@ -203,6 +203,87 @@ def _normalize_rms(data: np.ndarray, target_rms: float = 0.12) -> np.ndarray:
     return np.clip(data, -0.95, 0.95).astype(np.float32)
 
 
+def _detect_speech_utterances(
+    waveform: torch.Tensor,
+    sample_rate: int,
+    energy_threshold: float,
+    merge_gap_seconds: float,
+    min_segment_seconds: float,
+    pad_seconds: float = 0.15,
+    frame_ms: float = 30.0,
+    hop_ms: float = 10.0,
+) -> List[Dict]:
+    """
+    Détecte les tours de parole continus par énergie courte (VAD) plutôt que
+    sur une grille fixe de 2s, afin d'éviter de couper les phrases en plein milieu.
+    """
+    num_samples = int(waveform.numel())
+    if num_samples == 0:
+        return []
+
+    frame_samples = max(1, int(round((frame_ms / 1000.0) * sample_rate)))
+    hop_samples = max(1, int(round((hop_ms / 1000.0) * sample_rate)))
+    pad_samples = max(0, int(round(pad_seconds * sample_rate)))
+    merge_gap_samples = max(0, int(round(merge_gap_seconds * sample_rate)))
+    min_samples = max(1, int(round(min_segment_seconds * sample_rate)))
+
+    if num_samples < frame_samples:
+        rms = float(torch.sqrt(torch.mean(waveform * waveform) + 1e-12).item())
+        if rms > energy_threshold:
+            return [{
+                "start_sample": 0,
+                "end_sample": num_samples,
+                "start": 0.0,
+                "end": num_samples / sample_rate,
+            }]
+        return []
+
+    frames = waveform.unfold(0, frame_samples, hop_samples)
+    frame_rms = torch.sqrt(torch.mean(frames * frames, dim=1) + 1e-12)
+    active = (frame_rms > energy_threshold).tolist()
+
+    raw_intervals: List[List[int]] = []
+    in_speech = False
+    seg_start_idx = 0
+    for idx, is_active in enumerate(active):
+        if is_active and not in_speech:
+            in_speech = True
+            seg_start_idx = idx
+        elif not is_active and in_speech:
+            in_speech = False
+            s = max(0, seg_start_idx * hop_samples - pad_samples)
+            e = min(num_samples, (idx - 1) * hop_samples + frame_samples + pad_samples)
+            raw_intervals.append([s, e])
+
+    if in_speech:
+        s = max(0, seg_start_idx * hop_samples - pad_samples)
+        e = num_samples
+        raw_intervals.append([s, e])
+
+    if not raw_intervals:
+        return []
+
+    merged: List[List[int]] = [raw_intervals[0]]
+    for s, e in raw_intervals[1:]:
+        if s - merged[-1][1] <= merge_gap_samples:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+
+    utterances: List[Dict] = []
+    for s, e in merged:
+        if e - s < min_samples:
+            continue
+        utterances.append({
+            "start_sample": int(s),
+            "end_sample": int(e),
+            "start": s / sample_rate,
+            "end": e / sample_rate,
+        })
+
+    return utterances
+
+
 def _enforce_no_overlap(
     segments: List[Dict],
     guard_sec: float = 0.05
@@ -568,94 +649,107 @@ def separer_acteurs(
         sample_rate = config.SPEECHBRAIN_SAMPLE_RATE
 
     waveform = waveform.squeeze(0)
-    window_size = int(config.WINDOW_SECONDS * sample_rate)
-    
-    # Important :
-    # si step_size < window_size, les fenêtres se chevauchent.
-    # Cela peut créer des segments de diarisation qui se chevauchent.
-    # Pour une version stable, on utilise step_size = window_size.
-    step_size = window_size
-
-    # 4. Recherche des fenêtres d'énergie vocale
-    print("Recherche des fenêtres de dialogue...")
-
-    min_tail_size = int(getattr(config, "MIN_TAIL_SECONDS", 0.25) * sample_rate)
-
-    speech_windows = []
     num_samples = waveform.numel()
 
     if num_samples == 0:
         raise RuntimeError("L'audio chargé est vide.")
 
-    if num_samples < window_size:
-        # Cas d'un audio très court : on teste le fichier entier
-        energy = torch.sqrt(torch.mean(waveform ** 2)).item()
-        if energy > energy_threshold:
-            speech_windows.append({
-                "start_sample": 0,
-                "end_sample": num_samples,
-                "start": 0.0,
-                "end": num_samples / sample_rate,
-            })
-    else:
-        last_start = num_samples - window_size
+    # 4. Recherche des tours de parole continus (VAD par énergie courte, sans découpage fixe à 2s)
+    print("Recherche des tours de parole continus (VAD)...")
+    vad_pad_seconds = float(getattr(config, "VAD_PADDING_SECONDS", 0.15))
+    utterances = _detect_speech_utterances(
+        waveform=waveform,
+        sample_rate=sample_rate,
+        energy_threshold=energy_threshold,
+        merge_gap_seconds=merge_gap_seconds,
+        min_segment_seconds=min_segment_seconds,
+        pad_seconds=vad_pad_seconds,
+    )
 
-        for start_sample in range(0, last_start + 1, step_size):
-            end_sample = start_sample + window_size
-            chunk = waveform[start_sample:end_sample]
-            energy = torch.sqrt(torch.mean(chunk ** 2)).item()
+    print(f"Tours de parole détectés : {len(utterances)}")
 
-            if energy > energy_threshold:
-                speech_windows.append({
-                    "start_sample": start_sample,
-                    "end_sample": end_sample,
-                    "start": start_sample / sample_rate,
-                    "end": end_sample / sample_rate,
-                })
-
-        # Gestion de la queue finale si elle est suffisante
-        processed_until = ((last_start // step_size) * step_size) + window_size
-        if processed_until < num_samples:
-            tail = waveform[processed_until:num_samples]
-            if tail.numel() >= min_tail_size:
-                energy = torch.sqrt(torch.mean(tail ** 2)).item()
-                if energy > energy_threshold:
-                    speech_windows.append({
-                        "start_sample": processed_until,
-                        "end_sample": num_samples,
-                        "start": processed_until / sample_rate,
-                        "end": num_samples / sample_rate,
-                    })
-
-    print(f"Fenêtres de parole détectées : {len(speech_windows)}")
-
-    if not speech_windows:
+    if not utterances:
         raise RuntimeError(
             "Aucun passage parlé détecté. Vérifie le volume audio ou abaisse ENERGY_THRESHOLD."
         )
 
-    # 5. Extraction des embeddings vocaux
+    # 5. Extraction des embeddings vocaux (sur phrase complète; sous-découpage uniquement si changement net sur long segment)
     print("Extraction des empreintes vocales des acteurs...")
 
-    embeddings = []
-    total_windows = len(speech_windows)
+    subwindow_size = max(int(config.WINDOW_SECONDS * sample_rate), int(1.0 * sample_rate))
+    long_utterance_samples = int(max(6.0, config.WINDOW_SECONDS * 3.0) * sample_rate)
+    speaker_change_threshold = float(getattr(config, "SPEAKER_CHANGE_DISTANCE_THRESHOLD", 0.55))
 
-    for idx, item in enumerate(speech_windows, start=1):
-        if idx % 20 == 0 or idx == total_windows:
+    speech_windows: List[Dict] = []
+    embeddings: List[np.ndarray] = []
+    total_utterances = len(utterances)
+
+    for idx, utt in enumerate(utterances, start=1):
+        if idx % 20 == 0 or idx == total_utterances:
             print(
-                f"\rTraitement empreintes : {idx}/{total_windows} "
-                f"({idx * 100 // total_windows}%)",
+                f"\rTraitement empreintes : {idx}/{total_utterances} "
+                f"({idx * 100 // total_utterances}%)",
                 end="",
                 flush=True,
             )
 
-        chunk = waveform[item["start_sample"]:item["end_sample"]]
-        audio_batch = chunk.unsqueeze(0).to(device)
+        s_sample = utt["start_sample"]
+        e_sample = utt["end_sample"]
+        utt_len = e_sample - s_sample
 
-        with torch.no_grad():
-            embedding = speaker_model.encode_batch(audio_batch)
+        if utt_len <= long_utterance_samples:
+            chunk = waveform[s_sample:e_sample]
+            with torch.no_grad():
+                emb = speaker_model.encode_batch(chunk.unsqueeze(0).to(device))
+            speech_windows.append(utt)
+            embeddings.append(emb.squeeze().detach().cpu().numpy())
+            continue
 
-        embeddings.append(embedding.squeeze().detach().cpu().numpy())
+        # Long tour de parole : vérifie les sous-fenêtres pour ne scinder que si le locuteur change réellement
+        sub_ranges: List[Tuple[int, int]] = []
+        cursor = s_sample
+        while cursor < e_sample:
+            nxt = min(e_sample, cursor + subwindow_size)
+            if e_sample - nxt < int(1.0 * sample_rate):
+                nxt = e_sample
+            sub_ranges.append((cursor, nxt))
+            cursor = nxt
+
+        sub_embs: List[np.ndarray] = []
+        for sub_s, sub_e in sub_ranges:
+            chunk = waveform[sub_s:sub_e]
+            with torch.no_grad():
+                emb = speaker_model.encode_batch(chunk.unsqueeze(0).to(device))
+            sub_embs.append(emb.squeeze().detach().cpu().numpy())
+
+        group_start = sub_ranges[0][0]
+        group_end = sub_ranges[0][1]
+        group_embs = [sub_embs[0]]
+
+        for (sub_s, sub_e), sub_emb in zip(sub_ranges[1:], sub_embs[1:]):
+            mean_group_emb = np.mean(group_embs, axis=0)
+            if _cosine_distance(mean_group_emb, sub_emb) < speaker_change_threshold:
+                group_end = sub_e
+                group_embs.append(sub_emb)
+            else:
+                speech_windows.append({
+                    "start_sample": group_start,
+                    "end_sample": group_end,
+                    "start": group_start / sample_rate,
+                    "end": group_end / sample_rate,
+                })
+                embeddings.append(np.mean(group_embs, axis=0))
+                group_start = sub_s
+                group_end = sub_e
+                group_embs = [sub_emb]
+
+        speech_windows.append({
+            "start_sample": group_start,
+            "end_sample": group_end,
+            "start": group_start / sample_rate,
+            "end": group_end / sample_rate,
+        })
+        embeddings.append(np.mean(group_embs, axis=0))
 
     print("\nExtraction des empreintes terminée.")
 
@@ -683,7 +777,7 @@ def separer_acteurs(
         labels = clustering.fit_predict(X)
 
     # Fusion des clusters trop proches (stabilise les locuteurs)
-    merge_threshold = float(getattr(__import__("config"), "SPEAKER_MERGE_DISTANCE_THRESHOLD", 0.0))
+    merge_threshold = float(getattr(config, "SPEAKER_MERGE_DISTANCE_THRESHOLD", 0.0))
     if merge_threshold > 0 and len(np.unique(labels)) > 1:
         print(f"Fusion des clusters trop proches (seuil cosine < {merge_threshold:.2f})...")
         labels, _ = _merge_close_speaker_clusters(X, labels, merge_threshold)

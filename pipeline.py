@@ -154,27 +154,11 @@ class FilmTranslationPipeline:
                 speaker_references = json.load(f)["references"]
 
         # ----------------------------------------------------
-        # Étape 2b : Fractionnement Vidéo (image) & Musique par segment
-        # ----------------------------------------------------
-        if sync_mode == "stretch_media":
-            if start_step <= 2 or not self.timeline_manifest.exists():
-                print("\n>>> FRACTIONNEMENT VIDÉO & MUSIQUE PAR SEGMENT...")
-                instr_source = self.instrumental_audio if (self.preserve_music and self.instrumental_audio.exists()) else None
-                fractionner_video_et_musique(
-                    video_path=self.video_path,
-                    segments_data=segments_data,
-                    output_dir=self.work_dir,
-                    instrumental_audio_path=instr_source,
-                    force=(start_step <= 2),
-                )
-            else:
-                print(f"\n⏩ Fractionnement vidéo/musique ignoré (manifeste existant: {self.timeline_manifest})")
-
-        # ----------------------------------------------------
-        # Étape 3 : Transcription & Traduction (+ 1 fichier texte par segment)
+        # Étape 3 : Transcription (phrases complètes) & Traduction
         # ----------------------------------------------------
         txt_path = self.work_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
-        if start_step <= 3 or not self.dialogues_json.exists():
+        ran_step3 = start_step <= 3 or not self.dialogues_json.exists()
+        if ran_step3:
             print("\n>>> LANCEMENT ÉTAPE 3/5...")
             dialogues = transcrire_et_traduire(
                 segments_data=segments_data,
@@ -184,15 +168,6 @@ class FilmTranslationPipeline:
                 source_lang=config.SOURCE_LANGUAGE,
                 target_lang=config.TARGET_LANGUAGE
             )
-            if getattr(config, "MANUAL_TRANSLATION", True):
-                non_empty = sum(1 for d in dialogues if (d.get("french_text") or "").strip())
-                if non_empty == 0:
-                    print(
-                        "\n⏸️  Pipeline mis en pause après l'Étape 3 (mode traduction manuelle) :\n"
-                        f"   Complétez les lignes 'MG: ' dans : {txt_path}\n"
-                        "   Puis relancez avec --step 4 (ou --continuer)."
-                    )
-                    return self.output_video_path
         else:
             print(f"\n⏩ Étape 3 ignorée (fichier existant: {self.dialogues_json})")
             if txt_path.is_file():
@@ -201,6 +176,43 @@ class FilmTranslationPipeline:
             else:
                 with open(self.dialogues_json, "r", encoding="utf-8") as f:
                     dialogues = json.load(f)
+
+        # ----------------------------------------------------
+        # Étape 2b : Fractionnement Vidéo (image) & Musique par segment
+        # (exécuté après l'Étape 3 pour correspondre aux segments de phrases complètes)
+        # ----------------------------------------------------
+        if sync_mode == "stretch_media":
+            if ran_step3 or not self.timeline_manifest.exists():
+                print("\n>>> FRACTIONNEMENT VIDÉO & MUSIQUE PAR SEGMENT...")
+                instr_source = self.instrumental_audio if (self.preserve_music and self.instrumental_audio.exists()) else None
+                fractionner_video_et_musique(
+                    video_path=self.video_path,
+                    segments_data=segments_data,
+                    output_dir=self.work_dir,
+                    instrumental_audio_path=instr_source,
+                    force=ran_step3,
+                )
+                seg_by_idx = {int(s["index"]): s for s in segments_data}
+                for d in dialogues:
+                    seg_match = seg_by_idx.get(int(d["index"]))
+                    if seg_match:
+                        d["video_segment_path"] = seg_match.get("video_segment_path")
+                        d["music_segment_path"] = seg_match.get("music_segment_path")
+                if ran_step3 and self.dialogues_json.exists():
+                    with open(self.dialogues_json, "w", encoding="utf-8") as f:
+                        json.dump(dialogues, f, ensure_ascii=False, indent=2)
+            else:
+                print(f"\n⏩ Fractionnement vidéo/musique ignoré (manifeste existant: {self.timeline_manifest})")
+
+        if ran_step3 and getattr(config, "MANUAL_TRANSLATION", True):
+            non_empty = sum(1 for d in dialogues if (d.get("french_text") or "").strip())
+            if non_empty == 0:
+                print(
+                    "\n⏸️  Pipeline mis en pause après l'Étape 3 (mode traduction manuelle) :\n"
+                    f"   Complétez les lignes 'MG: ' dans : {txt_path}\n"
+                    "   Puis relancez avec --step 4 (ou --continuer)."
+                )
+                return self.output_video_path
 
         # Filtrer les répliques vides pour éviter une erreur bloquante à l'étape 4
         dialogues = [d for d in dialogues if (d.get("french_text") or "").strip()]

@@ -64,6 +64,13 @@ WHISPER_MODEL = "small"
 WHISPER_COMPUTE_TYPE = "float16" if USE_CUDA else "int8"
 WHISPER_BEAM_SIZE = 5
 
+# Transcription par phrases complètes (évite de couper les phrases entre segments)
+TRANSCRIBE_COMPLETE_SENTENCES = True
+SENTENCE_MAX_PAUSE_SECONDS = 1.20
+SENTENCE_MERGE_MAX_GAP_SECONDS = 1.50
+SENTENCE_MAX_DURATION_SECONDS = 25.0
+SENTENCE_PADDING_SECONDS = 0.06
+
 # Modèle de traduction automatique (optionnel, utilisé uniquement si MANUAL_TRANSLATION est False)
 TRANSLATION_MODEL = "Helsinki-NLP/opus-mt-en-fr"
 

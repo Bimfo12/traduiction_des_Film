@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import site
 import subprocess
 import sys
@@ -27,6 +28,8 @@ from typing import Dict, List, Optional, Tuple
 # Permet l'import direct de config quel que soit le dossier d'exécution
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np
+import soundfile as sf
 import torch
 from faster_whisper import WhisperModel
 
@@ -659,7 +662,70 @@ class TranscripteurTraducteur:
                 raise
 
         detected_lang = getattr(info, "language", self.source_lang or "inconnu")
-        return " ".join(texts).strip(), detected_lang
+        return _joindre_fragments_texte(texts), detected_lang
+
+    def transcrire_audio_avec_mots(
+        self,
+        audio_path: str | Path,
+        min_silence_duration_ms: int = 450,
+    ) -> Tuple[List[Dict], str]:
+        """
+        Transcrit un fichier audio continu avec horodatage mot-à-mot (`word_timestamps=True`)
+        afin de regrouper les mots en phrases complètes avant traduction/découpage.
+        """
+        lang_param = None if (not self.source_lang or self.source_lang.lower() == "auto") else self.source_lang
+
+        def _run_transcribe_words():
+            segments, info = self.whisper.transcribe(
+                str(audio_path),
+                language=lang_param,
+                beam_size=config.WHISPER_BEAM_SIZE,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                word_timestamps=True,
+                vad_parameters={"min_silence_duration_ms": min_silence_duration_ms},
+            )
+            collected_words: List[Dict] = []
+            for segment in segments:
+                seg_words = getattr(segment, "words", None)
+                if seg_words:
+                    for w in seg_words:
+                        w_txt = getattr(w, "word", "")
+                        if not w_txt or not w_txt.strip():
+                            continue
+                        w_start = float(getattr(w, "start", segment.start) or segment.start)
+                        w_end = float(getattr(w, "end", segment.end) or segment.end)
+                        collected_words.append({
+                            "start": w_start,
+                            "end": max(w_start, w_end),
+                            "word": w_txt,
+                        })
+                elif getattr(segment, "text", "").strip():
+                    collected_words.append({
+                        "start": float(segment.start),
+                        "end": max(float(segment.start), float(segment.end)),
+                        "word": " " + segment.text.strip(),
+                    })
+            return collected_words, info
+
+        try:
+            words, info = _run_transcribe_words()
+        except RuntimeError as exc:
+            err_msg = str(exc).lower()
+            if self.whisper_device == "cuda" and ("libcublas" in err_msg or "cudnn" in err_msg):
+                print("⚠️ Erreur CUDA 12 Faster-Whisper, bascule automatique de Whisper sur CPU (int8)...")
+                self.whisper_device = "cpu"
+                self.whisper = WhisperModel(
+                    self.whisper_model_size,
+                    device="cpu",
+                    compute_type="int8"
+                )
+                words, info = _run_transcribe_words()
+            else:
+                raise
+
+        detected_lang = getattr(info, "language", self.source_lang or "inconnu")
+        return words, detected_lang
 
     def traduire_texte(self, text: str) -> str:
         """
@@ -681,6 +747,491 @@ class TranscripteurTraducteur:
         )
 
 
+_ABBREVIATIONS_FIN_PHRASE = {
+    "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.",
+    "e.g.", "i.e.", "u.s.", "u.k.", "a.m.", "p.m.", "no.", "vol.", "fig.",
+    "m.", "mme.", "mlle.", "pr.", "av.", "bd.", "cf.", "env.", "ex.",
+}
+
+
+def _joindre_fragments_texte(fragments: List[str]) -> str:
+    """Joint des fragments transcrits en supprimant les '...' artificiels de coupure intermédiaire."""
+    propres = [f.strip() for f in fragments if f and f.strip()]
+    if not propres:
+        return ""
+    assembles: List[str] = []
+    for idx, frag in enumerate(propres):
+        if idx < len(propres) - 1:
+            frag = re.sub(r"(?:\.\.\.|…)+$", "", frag).strip()
+        if frag:
+            assembles.append(frag)
+    return " ".join(assembles).strip()
+
+
+def _est_phrase_complete(texte: str) -> bool:
+    """
+    Indique si *texte* se termine par une ponctuation finale de phrase complète
+    (., !, ?) et non par une suspension (...), une virgule ou une abréviation.
+    """
+    if not texte or not texte.strip():
+        return False
+
+    cleaned = texte.strip().rstrip(" \t\r\n\"'”’»)]}")
+    if not cleaned:
+        return False
+
+    if cleaned.endswith("...") or cleaned.endswith("..") or cleaned.endswith("…"):
+        return False
+
+    if cleaned[-1] not in ".!?":
+        return False
+
+    last_token = cleaned.split()[-1].strip("(\"'“‘«[{").lower()
+    if last_token in _ABBREVIATIONS_FIN_PHRASE:
+        return False
+
+    return True
+
+
+def _construire_texte_depuis_mots(words: List[Dict]) -> str:
+    """Reconstruit une phrase propre depuis une liste de mots Whisper."""
+    if not words:
+        return ""
+    morceaux: List[str] = []
+    last_idx = len(words) - 1
+    for i, w in enumerate(words):
+        raw = str(w.get("word") or "")
+        if i < last_idx:
+            # Supprime les points de suspension intermédiaires d'une coupure Whisper
+            raw = re.sub(r"(?:\.\.\.|…)+(?=\s*$)", "", raw)
+        morceaux.append(raw)
+    return " ".join("".join(morceaux).split()).strip()
+
+
+def _speaker_a_instant(timestamp: float, segments_data: List[Dict]) -> Optional[str]:
+    """Retourne le locuteur dont un segment diarisation couvre *timestamp*, ou None."""
+    for seg in segments_data:
+        if float(seg["start"]) <= timestamp <= float(seg["end"]):
+            return str(seg["speaker"])
+    return None
+
+
+def _decouper_mots_en_phrases(
+    words: List[Dict],
+    max_pause_seconds: float = 1.20,
+    segments_data: Optional[List[Dict]] = None,
+    speaker_change_pause: float = 0.55,
+) -> List[Dict]:
+    """
+    Regroupe les mots Whisper horodatés en phrases complètes.
+    Ne coupe que sur ponctuation finale complète (., !, ?), ou sur une pause longue /
+    changement net de locuteur accompagné d'une pause.
+    """
+    if not words:
+        return []
+
+    phrases: List[Dict] = []
+    current_words: List[Dict] = []
+
+    def _flush() -> None:
+        nonlocal current_words
+        if not current_words:
+            return
+        texte = _construire_texte_depuis_mots(current_words)
+        if texte:
+            phrases.append({
+                "start": float(current_words[0]["start"]),
+                "end": max(float(current_words[0]["start"]), float(current_words[-1]["end"])),
+                "text": texte,
+            })
+        current_words = []
+
+    for idx, w in enumerate(words):
+        w_text = str(w.get("word") or "")
+        if not w_text.strip():
+            continue
+
+        if current_words:
+            gap = float(w["start"]) - float(current_words[-1]["end"])
+            if gap >= max_pause_seconds:
+                _flush()
+            elif segments_data and gap >= speaker_change_pause:
+                spk_prev = _speaker_a_instant(float(current_words[-1]["end"]), segments_data)
+                spk_next = _speaker_a_instant(float(w["start"]), segments_data)
+                if spk_prev and spk_next and spk_prev != spk_next:
+                    _flush()
+
+        current_words.append(w)
+
+        next_w = words[idx + 1] if idx + 1 < len(words) else None
+        if next_w is not None:
+            next_raw = str(next_w.get("word") or "")
+            # Ne jamais couper à l'intérieur d'un même mot/nombre (ex: "3.5", "U.S.")
+            if next_raw and not next_raw[0].isspace():
+                continue
+
+        cand_text = _construire_texte_depuis_mots(current_words)
+        if _est_phrase_complete(cand_text):
+            if next_w is not None and cand_text.rstrip(" \t\r\n\"'”’»)]}").endswith("."):
+                next_gap = float(next_w["start"]) - float(current_words[-1]["end"])
+                next_alpha = next_raw.lstrip()
+                if next_gap < 0.45 and next_alpha and next_alpha[0].islower():
+                    continue
+            _flush()
+
+    _flush()
+    return phrases
+
+
+def _assigner_locuteur_par_chevauchement(
+    start: float,
+    end: float,
+    segments_data: List[Dict],
+    fallback_speaker: str = "V1",
+) -> str:
+    """Détermine l'acteur dominant d'une phrase par durée de chevauchement avec `segments_data`."""
+    if not segments_data:
+        return fallback_speaker
+
+    overlaps: Dict[str, float] = {}
+    for seg in segments_data:
+        ov = min(end, float(seg["end"])) - max(start, float(seg["start"]))
+        if ov > 0:
+            spk = str(seg["speaker"])
+            overlaps[spk] = overlaps.get(spk, 0.0) + ov
+
+    if overlaps:
+        return max(overlaps.items(), key=lambda item: item[1])[0]
+
+    mid = 0.5 * (start + end)
+    nearest = min(
+        segments_data,
+        key=lambda seg: abs(0.5 * (float(seg["start"]) + float(seg["end"])) - mid),
+    )
+    return str(nearest["speaker"])
+
+
+def _trouver_audio_continu(output_dir: Path, segments_data: List[Dict]) -> Optional[Path]:
+    """Recherche la piste audio continue (`vocals.wav` ou `audio_original.wav`) pour la transcription."""
+    search_roots = [output_dir]
+    for seg in segments_data:
+        ap = seg.get("audio_path")
+        if ap:
+            p = Path(ap).resolve()
+            if p.parent.name == "segments":
+                search_roots.append(p.parent.parent)
+            break
+
+    candidates: List[Path] = []
+    for root in search_roots:
+        candidates.extend([
+            root / "vocals.wav",
+            root / "htdemucs" / "audio_original" / "vocals.wav",
+            root / "htdemucs_ft" / "audio_original" / "vocals.wav",
+        ])
+        for match in sorted(root.glob("htdemucs*/*/vocals.wav")):
+            candidates.append(match)
+        candidates.append(root / "audio_original.wav")
+
+    for cand in candidates:
+        if cand.is_file() and cand.stat().st_size > 256:
+            return cand.resolve()
+    return None
+
+
+def _extraire_segment_audio_depuis_source(
+    source_wav: Path,
+    start_sec: float,
+    end_sec: float,
+    output_wav: Path,
+) -> None:
+    """Extrait [start_sec, end_sec] depuis `source_wav` vers un WAV PCM 16-bit."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    info = sf.info(str(source_wav))
+    sr = int(info.samplerate)
+    s_frame = max(0, min(info.frames, int(round(start_sec * sr))))
+    e_frame = max(s_frame + 1, min(info.frames, int(round(end_sec * sr))))
+    frames_to_read = max(1, e_frame - s_frame)
+
+    if s_frame < info.frames:
+        data, _ = sf.read(
+            str(source_wav),
+            start=s_frame,
+            frames=min(frames_to_read, info.frames - s_frame),
+            dtype="float32",
+            always_2d=True,
+        )
+    else:
+        data = np.zeros((1, max(1, info.channels)), dtype="float32")
+
+    data = np.clip(data, -1.0, 1.0)
+    if data.ndim == 2 and data.shape[1] == 1:
+        data = data[:, 0]
+    sf.write(str(output_wav), data, sr, subtype="PCM_16")
+
+
+def _concatener_audios_segments(
+    group_segments: List[Dict],
+    output_wav: Path,
+) -> None:
+    """Concatène plusieurs segments audio en insérant le silence exact des intervalles intermédiaires."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    chunks: List[np.ndarray] = []
+    target_sr: Optional[int] = None
+    target_ch: Optional[int] = None
+    prev_end: Optional[float] = None
+
+    for seg in group_segments:
+        ap = Path(seg["audio_path"])
+        data, sr = sf.read(str(ap), dtype="float32", always_2d=True)
+        if target_sr is None:
+            target_sr = int(sr)
+            target_ch = int(data.shape[1])
+        elif int(sr) != target_sr or int(data.shape[1]) != target_ch:
+            # Harmonise via canal mono/stéréo si nécessaire
+            if data.shape[1] != target_ch:
+                if target_ch == 1:
+                    data = data.mean(axis=1, keepdims=True)
+                else:
+                    data = np.repeat(data[:, :1], target_ch, axis=1)
+
+        if prev_end is not None:
+            gap_sec = max(0.0, float(seg["start"]) - prev_end)
+            gap_frames = int(round(gap_sec * target_sr))
+            if gap_frames > 0:
+                chunks.append(np.zeros((gap_frames, target_ch), dtype="float32"))
+
+        chunks.append(data)
+        prev_end = float(seg["end"])
+
+    if not chunks or target_sr is None:
+        raise RuntimeError("Impossible de concaténer des segments vides.")
+
+    merged = np.clip(np.vstack(chunks), -1.0, 1.0)
+    if merged.ndim == 2 and merged.shape[1] == 1:
+        merged = merged[:, 0]
+    sf.write(str(output_wav), merged, target_sr, subtype="PCM_16")
+
+
+def _synchroniser_segments_et_json(
+    segments_data: List[Dict],
+    new_segments: List[Dict],
+    output_dir: Path,
+) -> None:
+    """Met à jour `segments_data` en place et réécrit `segments_info.json`."""
+    segments_data[:] = new_segments
+    seg_info_path = output_dir / "segments_info.json"
+    with open(seg_info_path, "w", encoding="utf-8") as f:
+        json.dump(new_segments, f, ensure_ascii=False, indent=2)
+
+
+def _nettoyer_anciens_fichiers(directory: Path, pattern: str, keep_paths: set[Path]) -> None:
+    """Supprime les fichiers obsolètes qui ne font plus partie de la liste finale."""
+    if not directory.is_dir():
+        return
+    for old_file in directory.glob(pattern):
+        if old_file.resolve() not in keep_paths:
+            old_file.unlink(missing_ok=True)
+
+
+def _preparer_segments_phrases_completes_continu(
+    continuous_audio: Path,
+    segments_data: List[Dict],
+    trans_engine: TranscripteurTraducteur,
+    output_dir: Path,
+) -> List[Dict]:
+    """
+    Transcrit la piste audio continue avec `word_timestamps=True`, regroupe les mots
+    en phrases complètes, aligne les locuteurs, et reconstruit des segments audio
+    contenant chacun une phrase complète.
+    """
+    print(f"🔎 Découpage par phrases complètes sur la piste continue : {continuous_audio.name}")
+    words, detected_lang = trans_engine.transcrire_audio_avec_mots(continuous_audio)
+
+    max_pause = float(getattr(config, "SENTENCE_MAX_PAUSE_SECONDS", 1.20))
+    phrases = _decouper_mots_en_phrases(
+        words=words,
+        max_pause_seconds=max_pause,
+        segments_data=segments_data,
+    )
+
+    if not phrases:
+        return []
+
+    info = sf.info(str(continuous_audio))
+    total_dur = info.frames / info.samplerate
+    pad_sec = float(getattr(config, "SENTENCE_PADDING_SECONDS", 0.06))
+    guard_sec = float(getattr(config, "SEGMENT_GUARD_SECONDS", 0.05))
+
+    # Calcule des bornes [start, end] propres sans chevauchement
+    bounds: List[Tuple[float, float]] = []
+    for p in phrases:
+        s = max(0.0, float(p["start"]) - pad_sec)
+        e = min(total_dur, float(p["end"]) + pad_sec)
+        if e <= s:
+            e = min(total_dur, s + 0.15)
+        bounds.append((s, e))
+
+    for idx in range(len(bounds) - 1):
+        cur_s, cur_e = bounds[idx]
+        nxt_s, nxt_e = bounds[idx + 1]
+        if cur_e + guard_sec > nxt_s:
+            mid = 0.5 * (float(phrases[idx]["end"]) + float(phrases[idx + 1]["start"]))
+            new_cur_e = max(cur_s + 0.05, mid - 0.5 * guard_sec)
+            new_nxt_s = min(nxt_e - 0.05, mid + 0.5 * guard_sec)
+            if new_nxt_s <= new_cur_e:
+                new_cur_e = max(cur_s + 0.05, float(phrases[idx]["end"]))
+                new_nxt_s = max(new_cur_e + 0.01, float(phrases[idx + 1]["start"]))
+            bounds[idx] = (cur_s, new_cur_e)
+            bounds[idx + 1] = (new_nxt_s, nxt_e)
+
+    segments_dir = output_dir / "segments"
+    segments_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared: List[Dict] = []
+    new_segments_data: List[Dict] = []
+    kept_seg_files: set[Path] = set()
+
+    for idx, (phrase, (s_sec, e_sec)) in enumerate(zip(phrases, bounds), start=1):
+        speaker = _assigner_locuteur_par_chevauchement(s_sec, e_sec, segments_data)
+        seg_wav = (segments_dir / f"segment_{idx:05d}_{speaker}.wav").resolve()
+        _extraire_segment_audio_depuis_source(continuous_audio, s_sec, e_sec, seg_wav)
+        kept_seg_files.add(seg_wav)
+
+        dur = round(max(0.05, e_sec - s_sec), 3)
+        seg_entry = {
+            "index": idx,
+            "speaker": speaker,
+            "start": round(s_sec, 3),
+            "end": round(e_sec, 3),
+            "duration": dur,
+            "audio_path": str(seg_wav),
+        }
+        new_segments_data.append(seg_entry)
+        prepared.append({
+            **seg_entry,
+            "original_text": phrase["text"],
+            "lang_detected": detected_lang,
+        })
+
+    _nettoyer_anciens_fichiers(segments_dir, "segment_*.wav", kept_seg_files)
+    _synchroniser_segments_et_json(segments_data, new_segments_data, output_dir)
+    print(f"✅ {len(prepared)} phrase(s) complète(s) extraite(s) (au lieu de {len(words)} mots isolés).")
+    return prepared
+
+
+def _preparer_segments_phrases_completes_fusion(
+    segments_data: List[Dict],
+    trans_engine: TranscripteurTraducteur,
+    output_dir: Path,
+) -> List[Dict]:
+    """
+    Mode de repli lorsque seule la liste des segments découpés est disponible :
+    fusionne les segments audio consécutifs dont la phrase est incomplète et
+    re-transcrit l'audio complet fusionné avant traduction.
+    """
+    ordered = sorted(segments_data, key=lambda s: (float(s["start"]), int(s["index"])))
+    max_merge_gap = float(getattr(config, "SENTENCE_MERGE_MAX_GAP_SECONDS", 1.50))
+    max_duration = float(getattr(config, "SENTENCE_MAX_DURATION_SECONDS", 25.0))
+
+    segments_dir = output_dir / "segments"
+    segments_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = output_dir / "_tmp_sentence_merge"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    prepared: List[Dict] = []
+    new_segments_data: List[Dict] = []
+
+    try:
+        i = 0
+        new_idx = 0
+        while i < len(ordered):
+            seg = ordered[i]
+            text, lang = trans_engine.transcrire_audio(seg["audio_path"])
+            if not text:
+                i += 1
+                continue
+
+            group = [seg]
+            current_text = text
+            current_lang = lang
+            j = i + 1
+
+            while not _est_phrase_complete(current_text) and j < len(ordered):
+                nxt = ordered[j]
+                gap = float(nxt["start"]) - float(group[-1]["end"])
+                merged_dur = float(nxt["end"]) - float(group[0]["start"])
+                if gap > max_merge_gap or merged_dur > max_duration:
+                    break
+
+                candidate_group = group + [nxt]
+                tmp_wav = tmp_dir / f"merge_{i}_{j}.wav"
+                _concatener_audios_segments(candidate_group, tmp_wav)
+                merged_text, merged_lang = trans_engine.transcrire_audio(tmp_wav)
+                if not merged_text:
+                    break
+
+                group = candidate_group
+                current_text = merged_text
+                current_lang = merged_lang
+                j += 1
+
+            new_idx += 1
+            # Locuteur majoritaire en durée dans le groupe fusionné
+            dur_by_speaker: Dict[str, float] = {}
+            for g in group:
+                spk = str(g["speaker"])
+                dur_by_speaker[spk] = dur_by_speaker.get(spk, 0.0) + max(0.01, float(g["end"]) - float(g["start"]))
+            speaker = max(dur_by_speaker.items(), key=lambda item: item[1])[0]
+
+            s_sec = float(group[0]["start"])
+            e_sec = float(group[-1]["end"])
+            dur = round(max(0.05, e_sec - s_sec), 3)
+
+            staged_wav = tmp_dir / f"segment_{new_idx:05d}_{speaker}.wav"
+            if len(group) == 1:
+                shutil.copy2(str(group[0]["audio_path"]), str(staged_wav))
+            else:
+                _concatener_audios_segments(group, staged_wav)
+
+            final_wav = (segments_dir / f"segment_{new_idx:05d}_{speaker}.wav").resolve()
+            seg_entry = {
+                "index": new_idx,
+                "speaker": speaker,
+                "start": round(s_sec, 3),
+                "end": round(e_sec, 3),
+                "duration": dur,
+                "audio_path": str(final_wav),
+                "_staged_wav": str(staged_wav),
+            }
+            new_segments_data.append(seg_entry)
+            prepared.append({
+                **seg_entry,
+                "original_text": current_text,
+                "lang_detected": current_lang,
+            })
+            i = j
+
+        kept_files: set[Path] = set()
+        clean_segments_data: List[Dict] = []
+        for entry in new_segments_data:
+            staged = Path(entry.pop("_staged_wav"))
+            dest = Path(entry["audio_path"])
+            shutil.move(str(staged), str(dest))
+            kept_files.add(dest.resolve())
+            clean_segments_data.append(entry)
+
+        for p_entry in prepared:
+            p_entry.pop("_staged_wav", None)
+
+        _nettoyer_anciens_fichiers(segments_dir, "segment_*.wav", kept_files)
+        _synchroniser_segments_et_json(segments_data, clean_segments_data, output_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return prepared
+
+
 def transcrire_et_traduire(
     segments_data: List[Dict],
     output_dir: str | Path,
@@ -690,8 +1241,8 @@ def transcrire_et_traduire(
     target_lang: str = config.TARGET_LANGUAGE,
 ) -> List[Dict]:
     """
-    Parcourt chaque segment audio, transcrit les paroles originales (FR ou EN),
-    puis prépare le fichier texte pour la complétion des paroles en malgache.
+    Transcrit les dialogues par phrases complètes (FR ou EN), puis traduit en français
+    ou prépare le fichier texte pour la complétion des paroles en malgache.
 
     Args:
         segments_data: Liste des segments issus de l'étape 2.
@@ -707,6 +1258,7 @@ def transcrire_et_traduire(
     txt_path = output_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
 
     manual_mode = getattr(config, "MANUAL_TRANSLATION", False)
+    complete_sentences = bool(getattr(config, "TRANSCRIBE_COMPLETE_SENTENCES", True))
 
     print("=" * 60)
     if manual_mode:
@@ -721,16 +1273,21 @@ def transcrire_et_traduire(
         print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
         print(f"Langue cible           : Français ({target_lang})")
         print(f"Mode de traduction     : Automatique ({getattr(config, 'TRANSLATION_MODEL', 'MarianMT')})")
-    print(f"Segments à traiter     : {len(segments_data)}")
+    print(f"Segments initiaux      : {len(segments_data)}")
 
     # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
     existing_mg_texts: Dict[int, str] = {}
+    existing_mg_by_orig: Dict[str, str] = {}
     if manual_mode and txt_path.is_file():
         try:
             prev_dialogues, _, _ = synchroniser_dialogues_depuis_txt(txt_path)
             for d in prev_dialogues:
-                if d.get("malgache_text"):
-                    existing_mg_texts[d["index"]] = d["malgache_text"]
+                mg_val = (d.get("malgache_text") or "").strip()
+                if mg_val:
+                    existing_mg_texts[d["index"]] = mg_val
+                    orig_val = (d.get("original_text") or "").strip()
+                    if orig_val:
+                        existing_mg_by_orig[orig_val] = mg_val
             if existing_mg_texts:
                 print(f"✨ {len(existing_mg_texts)} traduction(s) malgache(s) préexistante(s) conservée(s).")
         except Exception as e:
@@ -746,33 +1303,58 @@ def transcrire_et_traduire(
     texts_dir = output_dir / "texts"
     texts_dir.mkdir(parents=True, exist_ok=True)
 
-    dialogues = []
-    total = len(segments_data)
+    prepared_segments: Optional[List[Dict]] = None
+    if complete_sentences:
+        continuous_audio = _trouver_audio_continu(output_dir, segments_data)
+        if continuous_audio is not None:
+            prepared_segments = _preparer_segments_phrases_completes_continu(
+                continuous_audio=continuous_audio,
+                segments_data=segments_data,
+                trans_engine=trans_engine,
+                output_dir=output_dir,
+            )
+        elif segments_data:
+            print("🔎 Fusion préalable des segments incomplets avant transcription...")
+            prepared_segments = _preparer_segments_phrases_completes_fusion(
+                segments_data=segments_data,
+                trans_engine=trans_engine,
+                output_dir=output_dir,
+            )
 
-    for i, seg in enumerate(segments_data, start=1):
+    items_to_process = prepared_segments if prepared_segments is not None else segments_data
+    dialogues = []
+    kept_text_files: set[Path] = set()
+    total = len(items_to_process)
+
+    for i, seg in enumerate(items_to_process, start=1):
         idx = seg["index"]
         audio_file = seg["audio_path"]
         speaker = seg["speaker"]
         start = seg["start"]
         end = seg["end"]
         duration = seg["duration"]
-        seg_text_file = texts_dir / f"text_{idx:05d}_{speaker}.txt"
+        seg_text_file = (texts_dir / f"text_{idx:05d}_{speaker}.txt").resolve()
 
         print(f"\n[{i}/{total}] Réplique de {speaker} ({start:.2f}s -> {end:.2f}s, {duration:.2f}s)")
 
-        # 1. Transcription Faster-Whisper
-        original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
+        # 1. Transcription Faster-Whisper (déjà effectuée sur phrase complète si prepared_segments)
+        if "original_text" in seg:
+            original_text = seg["original_text"]
+            lang_detected = seg.get("lang_detected", source_lang or "inconnu")
+        else:
+            original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
+
         if not original_text:
             seg_text_file.write_text("", encoding="utf-8")
+            kept_text_files.add(seg_text_file)
             print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")
             continue
 
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
-<<<<<<< HEAD
         # 2. Traduction automatique en français OU mode manuel
         if manual_mode:
-            target_text = existing_mg_texts.get(idx, "")
+            target_text = existing_mg_by_orig.get(original_text) or existing_mg_texts.get(idx, "")
             if target_text:
                 print(f"  🇲🇬 [MG déjà renseigné] : \"{target_text}\"")
             else:
@@ -793,17 +1375,7 @@ def transcrire_et_traduire(
 
         # Un fichier texte dédié par segment audio à traduire (même nombre que les segments audio/vidéo/musique)
         seg_text_file.write_text(target_text.strip(), encoding="utf-8")
-=======
-        # 2. Texte cible : récupère l'existant, traduit automatiquement si configuré, sinon vide
-        malgache_text = existing_mg_texts.get(idx, "")
-        if malgache_text:
-            print(f"  ✓ [Traduction déjà renseignée] : \"{malgache_text}\"")
-        elif not manual_mode and trans_engine.translator is not None:
-            malgache_text = trans_engine.traduire_texte(original_text)
-            print(f"  🌐 [Traduit auto ({target_lang.upper()})] : \"{malgache_text}\"")
-        else:
-            print(f"  ✏️ [À compléter] : (dans {txt_path.name})")
->>>>>>> 59ea149 (Sauvegarde des modifications locales)
+        kept_text_files.add(seg_text_file)
 
         dialogues.append({
             "index": idx,
@@ -821,11 +1393,12 @@ def transcrire_et_traduire(
             "french_text": target_text,
         })
 
+    _nettoyer_anciens_fichiers(texts_dir, "text_*.txt", kept_text_files)
+
     # Sauvegarde des dialogues en JSON (et en TXT si mode manuel)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(dialogues, f, ensure_ascii=False, indent=2)
 
-<<<<<<< HEAD
     if manual_mode:
         generer_fichier_texte_malgache(dialogues, txt_path)
         print("\n" + "=" * 70)
@@ -845,31 +1418,8 @@ def transcrire_et_traduire(
         print("\n" + "=" * 70)
         print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en français !")
         print(f"📄 Fichier JSON généré : {json_path}")
-        print(f"📝 Fichiers texte individuels ({len(segments_data)}) : {texts_dir}")
+        print(f"📝 Fichiers texte individuels ({len(dialogues)}) : {texts_dir}")
         print("=" * 70 + "\n")
-=======
-    generer_fichier_texte_malgache(dialogues, txt_path)
-
-    # Affichage des instructions pour l'utilisateur
-    print("\n" + "=" * 70)
-    if manual_mode:
-        print("✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE DE TRADUCTION PRÊT !")
-        print("=" * 70)
-        print("📄 Fichier texte à compléter :")
-        print(f"   👉 {txt_path}")
-        print("\n📌 PROCÉDURE À SUIVRE :")
-        print("  1. Ouvrez le fichier ci-dessus avec votre éditeur de texte (ou Google Drive).")
-        print("  2. Pour chaque réplique, écrivez la traduction après 'MG: '.")
-        print("  3. Enregistrez les modifications du fichier.")
-        print("  4. Lancez ensuite la commande suivante pour continuer :")
-        print("     👉 python main.py <nom_de_la_video> --continuer")
-        print("     (ou : python pipeline.py <nom_de_la_video> --step 4)")
-    else:
-        print("✅ ÉTAPE 3 TERMINÉE : TRANSCRIPTION ET TRADUCTION AUTOMATIQUE PRÊTES !")
-        print("=" * 70)
-        print(f"📄 Fichiers générés : {json_path} & {txt_path}")
-    print("=" * 70 + "\n")
->>>>>>> 59ea149 (Sauvegarde des modifications locales)
 
     return dialogues
 
