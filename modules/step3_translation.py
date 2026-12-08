@@ -635,9 +635,11 @@ class TranscripteurTraducteur:
                 str(audio_path),
                 language=lang_param,
                 beam_size=config.WHISPER_BEAM_SIZE,
-                vad_filter=True,
-                condition_on_previous_text=False,
-                vad_parameters={"min_silence_duration_ms": 350},
+                # Les fichiers sont déjà des répliques découpées par la diarisation.
+                # Le VAD de Whisper sur un clip court peut supprimer le début ou la fin
+                # d'une phrase; laisser Whisper transcrire le clip complet préserve le contexte.
+                vad_filter=False,
+                condition_on_previous_text=True,
             )
             texts = [segment.text.strip() for segment in segments if segment.text.strip()]
             return texts, info

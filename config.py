@@ -27,8 +27,8 @@ SPEECHBRAIN_MODEL_SOURCE = "speechbrain/spkrec-ecapa-voxceleb"
 SPEECHBRAIN_SAMPLE_RATE = 16000
 
 # Paramètres de détection de voix
-WINDOW_SECONDS = 2.00
-STEP_SECONDS = 1.00
+WINDOW_SECONDS = 3.00
+STEP_SECONDS = 1.50
 ENERGY_THRESHOLD = 0.012
 
 # Paramètres de clustering des voix
@@ -39,7 +39,7 @@ NUMBER_OF_SPEAKERS = None          # None pour détection automatique, ou entier
 REFERENCE_MAX_SECONDS = 20.0
 
 # Fusion de segments proches d'un même locuteur
-MERGE_GAP_SECONDS = 0.45
+MERGE_GAP_SECONDS = 0.80
 MIN_SEGMENT_SECONDS = 0.70
 
 # ---------------------------------------------------------------------------
