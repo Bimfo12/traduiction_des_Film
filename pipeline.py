@@ -131,7 +131,10 @@ class FilmTranslationPipeline:
                         device=self.device
                     )
                 except Exception as e:
-                    print(f"⚠️ Erreur lors de la séparation Demucs ({e}). Poursuite sur l'audio complet.")
+                    raise RuntimeError(
+                        "Échec obligatoire de la séparation Demucs voix/musique; "
+                        "le pipeline ne peut pas continuer sans les pistes séparées."
+                    ) from e
             if self.vocals_audio.exists():
                 audio_for_diarization = self.vocals_audio
 

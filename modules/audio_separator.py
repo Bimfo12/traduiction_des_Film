@@ -120,7 +120,39 @@ def separer_voix_musique(
         str(audio_path)
     ]
 
-    subprocess.run(demucs_cmd, check=True)
+    attempts = [device]
+    if device.lower() == "cuda":
+        attempts.append("cpu")
+
+    last_error: subprocess.CompletedProcess[str] | None = None
+    for attempt_index, attempt_device in enumerate(attempts, start=1):
+        attempt_cmd = list(demucs_cmd)
+        attempt_cmd[attempt_cmd.index("-d") + 1] = attempt_device
+        if attempt_device == "cpu":
+            attempt_cmd[attempt_cmd.index("--shifts") + 1] = "1"
+
+        print(
+            f"⏳ Tentative Demucs {attempt_index}/{len(attempts)} "
+            f"sur {attempt_device.upper()}..."
+        )
+        last_error = subprocess.run(
+            attempt_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if last_error.returncode == 0:
+            break
+
+        diagnostic = (last_error.stderr or last_error.stdout or "sortie Demucs vide").strip()
+        print(f"⚠️ Demucs a échoué (code {last_error.returncode}) :")
+        print("\n".join(diagnostic.splitlines()[-20:]))
+
+    if last_error is None or last_error.returncode != 0:
+        raise RuntimeError(
+            "Demucs n'a pas pu séparer les voix de la musique sur CUDA ni sur CPU. "
+            "Consultez les dernières lignes de sortie Demucs ci-dessus."
+        )
 
     base_name = audio_path.stem
     # Demucs écrit par défaut dans output_dir / model_name / base_name /
