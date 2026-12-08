@@ -187,7 +187,6 @@ class CloneurVocalActeur:
         print(f"Dossier des segments: {self.segments_dir}")
 
         print("Chargement du modèle XTTS v2 en mémoire...")
-<<<<<<< HEAD
         patch_xtts_transformers_compat()
         from TTS.api import TTS
         patch_xtts_transformers_compat()
@@ -196,14 +195,6 @@ class CloneurVocalActeur:
             progress_bar=False,
             gpu=self.use_gpu
         )
-=======
-        with _torch_load_legacy_compat():
-            self.tts = TTS(
-                model_name=self.model_name,
-                progress_bar=False,
-                gpu=self.use_gpu
-            )
->>>>>>> 59ea149 (Sauvegarde des modifications locales)
         print("✓ Modèle XTTS v2 prêt.")
 
         self.actor_segments = self._indexer_segments_acteurs()

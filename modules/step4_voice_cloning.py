@@ -83,21 +83,12 @@ class VoiceManager:
                 try:
                     patch_xtts_transformers_compat()
                     from TTS.api import TTS
-<<<<<<< HEAD
                     patch_xtts_transformers_compat()
                     self.xtts = TTS(
                         model_name=model_name,
                         progress_bar=False,
                         gpu=gpu and torch.cuda.is_available()
                     )
-=======
-                    with _torch_load_legacy_compat():
-                        self.xtts = TTS(
-                            model_name=model_name,
-                            progress_bar=False,
-                            gpu=gpu and torch.cuda.is_available()
-                        )
->>>>>>> 59ea149 (Sauvegarde des modifications locales)
                     print("✓ XTTS v2 direct initialisé.")
                 except Exception as e2:
                     raise RuntimeError(

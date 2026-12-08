@@ -706,7 +706,6 @@ def transcrire_et_traduire(
     json_path = output_dir / "dialogues_traduits.json"
     txt_path = output_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
 
-<<<<<<< HEAD
     manual_mode = getattr(config, "MANUAL_TRANSLATION", False)
 
     print("=" * 60)
@@ -722,16 +721,6 @@ def transcrire_et_traduire(
         print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
         print(f"Langue cible           : Français ({target_lang})")
         print(f"Mode de traduction     : Automatique ({getattr(config, 'TRANSLATION_MODEL', 'MarianMT')})")
-=======
-    manual_mode = getattr(config, "MANUAL_TRANSLATION", True)
-
-    print("=" * 60)
-    print("📝 ÉTAPE 3 : TRANSCRIPTION & PRÉPARATION DE LA TRADUCTION")
-    print("=" * 60)
-    print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
-    print(f"Langue cible           : {target_lang}")
-    print(f"Mode de traduction     : {'Manuel (à compléter dans le fichier texte)' if manual_mode else 'Automatique (MarianMT)'}")
->>>>>>> 59ea149 (Sauvegarde des modifications locales)
     print(f"Segments à traiter     : {len(segments_data)}")
 
     # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
