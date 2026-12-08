@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List
 
@@ -27,6 +28,22 @@ from modules.segment_sync import assembler_segment_video_musique_voix, get_media
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 install_torchaudio_patch()
+
+
+@contextmanager
+def _torch_load_legacy_compat():
+    """Autorise le chargement des checkpoints XTTS sous PyTorch >= 2.6 (weights_only=True par défaut)."""
+    orig_load = torch.load
+
+    def _compat_load(*args, **kwargs):
+        kwargs.setdefault("weights_only", False)
+        return orig_load(*args, **kwargs)
+
+    torch.load = _compat_load
+    try:
+        yield
+    finally:
+        torch.load = orig_load
 
 
 class VoiceManager:
@@ -66,12 +83,21 @@ class VoiceManager:
                 try:
                     patch_xtts_transformers_compat()
                     from TTS.api import TTS
+<<<<<<< HEAD
                     patch_xtts_transformers_compat()
                     self.xtts = TTS(
                         model_name=model_name,
                         progress_bar=False,
                         gpu=gpu and torch.cuda.is_available()
                     )
+=======
+                    with _torch_load_legacy_compat():
+                        self.xtts = TTS(
+                            model_name=model_name,
+                            progress_bar=False,
+                            gpu=gpu and torch.cuda.is_available()
+                        )
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
                     print("✓ XTTS v2 direct initialisé.")
                 except Exception as e2:
                     raise RuntimeError(
@@ -499,11 +525,16 @@ def generer_doublage(
                 voice_manager.register_voice(speaker, ref_segment)
 
                 # Synthèse vocale avec clonage de l'acteur
+                tts_lang = (
+                    getattr(config, "XTTS_LANGUAGE", "fr")
+                    if engine.lower() == "xtts"
+                    else config.TARGET_LANGUAGE
+                )
                 voice_manager.speak(
                     speaker=speaker,
                     text=french_text,
                     output_file=raw_tts_file,
-                    language=config.TARGET_LANGUAGE,
+                    language=tts_lang,
                     reference_wav=ref_segment
                 )
                 source_file = raw_tts_file

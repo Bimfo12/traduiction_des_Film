@@ -3,12 +3,14 @@ Configuration centrale pour la chaîne de traduction et doublage de film.
 """
 
 from pathlib import Path
+import os
 import torch
 
-# Chemins de base du projet
+# Chemins de base du projet (surchargeables via variables d'environnement pour Colab / Drive)
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_WORK_DIR = BASE_DIR / "workspace"
-DEFAULT_OUTPUT_DIR = BASE_DIR / "output"
+DEFAULT_WORK_DIR = Path(os.environ.get("TRADI_WORK_DIR", str(BASE_DIR / "workspace")))
+DEFAULT_OUTPUT_DIR = Path(os.environ.get("TRADI_OUTPUT_DIR", str(BASE_DIR / "output")))
+PRETRAINED_MODELS_DIR = Path(os.environ.get("TRADI_PRETRAINED_DIR", str(BASE_DIR / "pretrained_models")))
 
 # Détection automatique de l'accélérateur GPU
 USE_CUDA = torch.cuda.is_available()
@@ -48,7 +50,11 @@ MIN_SEGMENT_SECONDS = 0.70
 # Langue source de la vidéo : "auto" (détecte automatiquement le français ou l'anglais), ou "fr", "en"
 SOURCE_LANGUAGE = "auto"
 
+<<<<<<< HEAD
 # Langue cible : Français ("fr")
+=======
+# Langue cible : Malgache ("mg")
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
 TARGET_LANGUAGE = "fr"
 
 # Mode de traduction manuelle : si True, génère le fichier texte avec les répliques

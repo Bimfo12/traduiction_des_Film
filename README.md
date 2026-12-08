@@ -67,7 +67,20 @@ Ce script produit pour chaque voix :
 
 ---
 
-## 🚀 Traduire un Film Entier
+## ☁️ Exécution sur Google Colab (GPU gratuit)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Bimfo12/traduiction_des_Film/blob/main/colab_pipeline.ipynb)
+
+1. Ouvrez [colab_pipeline.ipynb](colab_pipeline.ipynb) dans Google Colab (via le badge ci-dessus après push sur GitHub, ou en l'important manuellement).
+2. Activez l'accélération GPU : **Exécution → Modifier le type d'exécution → GPU T4**.
+3. Exécutez les cellules dans l'ordre :
+   - Montage optionnel de **Google Drive** pour conserver `workspace/`, `output/` et `pretrained_models/` via `TRADI_WORK_DIR`, `TRADI_OUTPUT_DIR` et `TRADI_PRETRAINED_DIR`.
+   - Installation dédiée via `requirements-colab.txt` (conserve le PyTorch CUDA de Colab et utilise `coqui-tts`).
+   - Lancement en mode automatique (`MANUAL_TRANSLATION = False`) ou en deux temps avec traduction manuelle (`MANUAL_TRANSLATION = True`, puis reprise à l'étape 4).
+
+---
+
+## 🚀 Traduire un Film Entier (Local)
 
 ### 1. Activer l'environnement virtuel
 ```bash

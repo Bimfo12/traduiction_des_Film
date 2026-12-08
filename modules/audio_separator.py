@@ -83,13 +83,34 @@ def separer_voix_musique(
     print(f"Périphérique  : {device}")
     print("⏳ Séparation en cours avec Demucs...")
 
-    # Utilise le python de l'environnement virtuel pour lancer demucs
+    # Utilise le python de l'environnement virtuel pour lancer demucs,
+    # avec patch soundfile pour éviter les erreurs torchcodec / libnvrtc sur Colab & torchaudio >= 2.9
     venv_python = config.BASE_DIR / "venv" / "bin" / "python"
     python_cmd = str(venv_python) if venv_python.exists() else sys.executable
 
+    demucs_launcher = (
+        "import sys, torch, torchaudio, soundfile as sf; "
+        "_orig_load, _orig_save = torchaudio.load, torchaudio.save; "
+        "def _sf_load(p, *a, **kw):\n"
+        "    try:\n"
+        "        d, sr = sf.read(str(p), dtype='float32', always_2d=True)\n"
+        "        return torch.from_numpy(d).T.contiguous(), int(sr)\n"
+        "    except Exception:\n"
+        "        return _orig_load(p, *a, **kw)\n"
+        "def _sf_save(p, src, sr, *a, **kw):\n"
+        "    try:\n"
+        "        arr = src.detach().cpu().numpy()\n"
+        "        if arr.ndim == 2: arr = arr.T\n"
+        "        sf.write(str(p), arr, int(sr), subtype='PCM_16')\n"
+        "    except Exception:\n"
+        "        _orig_save(p, src, sr, *a, **kw)\n"
+        "torchaudio.load, torchaudio.save = _sf_load, _sf_save; "
+        "from demucs.separate import main; sys.exit(main())"
+    )
+
     demucs_cmd = [
         python_cmd,
-        "-m", "demucs.separate",
+        "-c", demucs_launcher,
         "--two-stems=vocals",
         "-n", model_name,
         "-d", device,

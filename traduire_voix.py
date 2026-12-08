@@ -18,13 +18,16 @@ from faster_whisper import WhisperModel
 from transformers import MarianMTModel, MarianTokenizer
 
 
+BASE_DIR = Path(__file__).resolve().parent
+
+
 def natural_sort_key(file_path: Path):
     """Trie les fichiers de manière naturelle (ex: V1, V2, V10...)."""
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', file_path.name)]
 
 
 def traduire_dossier_voix(
-    voices_dir: str | Path = "/home/edouard/Bureau/traduiction_des_Film/workspace/video/voices",
+    voices_dir: str | Path = BASE_DIR / "workspace" / "video" / "voices",
     output_dir: str | Path | None = None,
     whisper_model_size: str = "small",
     device: str = "cpu"
@@ -185,7 +188,7 @@ def main():
     parser.add_argument(
         "--voices-dir",
         type=str,
-        default="/home/edouard/Bureau/traduiction_des_Film/workspace/video/voices",
+        default=str(BASE_DIR / "workspace" / "video" / "voices"),
         help="Dossier contenant les fichiers audio de voix (défaut: workspace/video/voices)"
     )
     parser.add_argument(

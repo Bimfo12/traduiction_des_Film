@@ -31,6 +31,7 @@ from modules import (
     fusionner_video_audio,
     concatener_segments_video,
 )
+from modules.step3_translation import synchroniser_dialogues_depuis_txt
 
 
 class FilmTranslationPipeline:
@@ -172,6 +173,7 @@ class FilmTranslationPipeline:
         # ----------------------------------------------------
         # Étape 3 : Transcription & Traduction (+ 1 fichier texte par segment)
         # ----------------------------------------------------
+        txt_path = self.work_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
         if start_step <= 3 or not self.dialogues_json.exists():
             print("\n>>> LANCEMENT ÉTAPE 3/5...")
             dialogues = transcrire_et_traduire(
@@ -182,10 +184,30 @@ class FilmTranslationPipeline:
                 source_lang=config.SOURCE_LANGUAGE,
                 target_lang=config.TARGET_LANGUAGE
             )
+            if getattr(config, "MANUAL_TRANSLATION", True):
+                non_empty = sum(1 for d in dialogues if (d.get("french_text") or "").strip())
+                if non_empty == 0:
+                    print(
+                        "\n⏸️  Pipeline mis en pause après l'Étape 3 (mode traduction manuelle) :\n"
+                        f"   Complétez les lignes 'MG: ' dans : {txt_path}\n"
+                        "   Puis relancez avec --step 4 (ou --continuer)."
+                    )
+                    return self.output_video_path
         else:
             print(f"\n⏩ Étape 3 ignorée (fichier existant: {self.dialogues_json})")
-            with open(self.dialogues_json, "r", encoding="utf-8") as f:
-                dialogues = json.load(f)
+            if txt_path.is_file():
+                dialogues, nb_ok, nb_empty = synchroniser_dialogues_depuis_txt(txt_path, self.dialogues_json)
+                print(f"🔄 Synchronisation depuis {txt_path.name} : {nb_ok} complétée(s), {nb_empty} vide(s).")
+            else:
+                with open(self.dialogues_json, "r", encoding="utf-8") as f:
+                    dialogues = json.load(f)
+
+        # Filtrer les répliques vides pour éviter une erreur bloquante à l'étape 4
+        dialogues = [d for d in dialogues if (d.get("french_text") or "").strip()]
+        if not dialogues:
+            raise RuntimeError(
+                f"Aucune réplique traduite disponible pour l'Étape 4. Vérifiez {txt_path} ou {self.dialogues_json}."
+            )
 
         if sync_mode == "stretch_media":
             # ------------------------------------------------
@@ -285,6 +307,11 @@ def parse_args():
         help="Étape de démarrage (1=tout, 2=diarisation, 3=traduction, 4=doublage, 5=fusion)"
     )
     parser.add_argument(
+        "--continuer",
+        action="store_true",
+        help="Reprend le pipeline à l'étape 4 après avoir complété dialogues_malgache.txt"
+    )
+    parser.add_argument(
         "--speakers",
         type=int,
         default=None,
@@ -318,7 +345,8 @@ def parse_args():
 
 
 if __name__ == "__main__":
-    args = parse_args()
+    args = parser.parse_args()
+    start_step = max(args.step, 4) if args.continuer else args.step
     pipeline = FilmTranslationPipeline(
         video_path=args.video,
         output_video_path=args.output,
@@ -329,4 +357,4 @@ if __name__ == "__main__":
         tts_engine=args.tts,
         preserve_music=not args.no_music
     )
-    pipeline.run_all(start_step=args.step)
+    pipeline.run_all(start_step=start_step)

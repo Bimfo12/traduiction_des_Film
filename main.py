@@ -46,6 +46,7 @@ def main():
         pipeline.run_all(start_step=start_step)
     else:
         args = parse_args()
+        start_step = max(args.step, 4) if getattr(args, "continuer", False) else args.step
         pipeline = FilmTranslationPipeline(
             video_path=args.video,
             output_video_path=args.output,
@@ -56,7 +57,7 @@ def main():
             tts_engine=args.tts,
             preserve_music=not args.no_music
         )
-        pipeline.run_all(start_step=args.step)
+        pipeline.run_all(start_step=start_step)
 
 
 if __name__ == "__main__":

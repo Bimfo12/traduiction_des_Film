@@ -706,6 +706,7 @@ def transcrire_et_traduire(
     json_path = output_dir / "dialogues_traduits.json"
     txt_path = output_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
 
+<<<<<<< HEAD
     manual_mode = getattr(config, "MANUAL_TRANSLATION", False)
 
     print("=" * 60)
@@ -721,6 +722,16 @@ def transcrire_et_traduire(
         print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
         print(f"Langue cible           : Français ({target_lang})")
         print(f"Mode de traduction     : Automatique ({getattr(config, 'TRANSLATION_MODEL', 'MarianMT')})")
+=======
+    manual_mode = getattr(config, "MANUAL_TRANSLATION", True)
+
+    print("=" * 60)
+    print("📝 ÉTAPE 3 : TRANSCRIPTION & PRÉPARATION DE LA TRADUCTION")
+    print("=" * 60)
+    print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
+    print(f"Langue cible           : {target_lang}")
+    print(f"Mode de traduction     : {'Manuel (à compléter dans le fichier texte)' if manual_mode else 'Automatique (MarianMT)'}")
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
     print(f"Segments à traiter     : {len(segments_data)}")
 
     # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
@@ -769,6 +780,7 @@ def transcrire_et_traduire(
 
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
+<<<<<<< HEAD
         # 2. Traduction automatique en français OU mode manuel
         if manual_mode:
             target_text = existing_mg_texts.get(idx, "")
@@ -792,6 +804,17 @@ def transcrire_et_traduire(
 
         # Un fichier texte dédié par segment audio à traduire (même nombre que les segments audio/vidéo/musique)
         seg_text_file.write_text(target_text.strip(), encoding="utf-8")
+=======
+        # 2. Texte cible : récupère l'existant, traduit automatiquement si configuré, sinon vide
+        malgache_text = existing_mg_texts.get(idx, "")
+        if malgache_text:
+            print(f"  ✓ [Traduction déjà renseignée] : \"{malgache_text}\"")
+        elif not manual_mode and trans_engine.translator is not None:
+            malgache_text = trans_engine.traduire_texte(original_text)
+            print(f"  🌐 [Traduit auto ({target_lang.upper()})] : \"{malgache_text}\"")
+        else:
+            print(f"  ✏️ [À compléter] : (dans {txt_path.name})")
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
 
         dialogues.append({
             "index": idx,
@@ -813,6 +836,7 @@ def transcrire_et_traduire(
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(dialogues, f, ensure_ascii=False, indent=2)
 
+<<<<<<< HEAD
     if manual_mode:
         generer_fichier_texte_malgache(dialogues, txt_path)
         print("\n" + "=" * 70)
@@ -834,6 +858,29 @@ def transcrire_et_traduire(
         print(f"📄 Fichier JSON généré : {json_path}")
         print(f"📝 Fichiers texte individuels ({len(segments_data)}) : {texts_dir}")
         print("=" * 70 + "\n")
+=======
+    generer_fichier_texte_malgache(dialogues, txt_path)
+
+    # Affichage des instructions pour l'utilisateur
+    print("\n" + "=" * 70)
+    if manual_mode:
+        print("✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE DE TRADUCTION PRÊT !")
+        print("=" * 70)
+        print("📄 Fichier texte à compléter :")
+        print(f"   👉 {txt_path}")
+        print("\n📌 PROCÉDURE À SUIVRE :")
+        print("  1. Ouvrez le fichier ci-dessus avec votre éditeur de texte (ou Google Drive).")
+        print("  2. Pour chaque réplique, écrivez la traduction après 'MG: '.")
+        print("  3. Enregistrez les modifications du fichier.")
+        print("  4. Lancez ensuite la commande suivante pour continuer :")
+        print("     👉 python main.py <nom_de_la_video> --continuer")
+        print("     (ou : python pipeline.py <nom_de_la_video> --step 4)")
+    else:
+        print("✅ ÉTAPE 3 TERMINÉE : TRANSCRIPTION ET TRADUCTION AUTOMATIQUE PRÊTES !")
+        print("=" * 70)
+        print(f"📄 Fichiers générés : {json_path} & {txt_path}")
+    print("=" * 70 + "\n")
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
 
     return dialogues
 

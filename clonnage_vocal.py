@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -147,6 +148,22 @@ def patch_xtts_transformers_compat() -> None:
 install_torchaudio_patch()
 
 
+@contextmanager
+def _torch_load_legacy_compat():
+    """Autorise le chargement des checkpoints XTTS sous PyTorch >= 2.6 (weights_only=True par défaut)."""
+    orig_load = torch.load
+
+    def _compat_load(*args, **kwargs):
+        kwargs.setdefault("weights_only", False)
+        return orig_load(*args, **kwargs)
+
+    torch.load = _compat_load
+    try:
+        yield
+    finally:
+        torch.load = orig_load
+
+
 class CloneurVocalActeur:
     """
     Gestionnaire de clonage vocal XTTS v2 utilisant les segments originaux des acteurs.
@@ -170,6 +187,7 @@ class CloneurVocalActeur:
         print(f"Dossier des segments: {self.segments_dir}")
 
         print("Chargement du modèle XTTS v2 en mémoire...")
+<<<<<<< HEAD
         patch_xtts_transformers_compat()
         from TTS.api import TTS
         patch_xtts_transformers_compat()
@@ -178,6 +196,14 @@ class CloneurVocalActeur:
             progress_bar=False,
             gpu=self.use_gpu
         )
+=======
+        with _torch_load_legacy_compat():
+            self.tts = TTS(
+                model_name=self.model_name,
+                progress_bar=False,
+                gpu=self.use_gpu
+            )
+>>>>>>> 59ea149 (Sauvegarde des modifications locales)
         print("✓ Modèle XTTS v2 prêt.")
 
         self.actor_segments = self._indexer_segments_acteurs()
@@ -313,7 +339,7 @@ def main():
     parser.add_argument(
         "--segments-dir",
         type=str,
-        default="/home/edouard/Bureau/traduiction_des_Film/workspace/video/segments",
+        default=str(config.DEFAULT_WORK_DIR / "video" / "segments"),
         help="Dossier contenant les segments audio des acteurs"
     )
     parser.add_argument(
@@ -353,7 +379,7 @@ def main():
     parser.add_argument(
         "--dialogues-json",
         type=str,
-        default="/home/edouard/Bureau/traduiction_des_Film/workspace/video/dialogues_traduits.json",
+        default=str(config.DEFAULT_WORK_DIR / "video" / "dialogues_traduits.json"),
         help="Chemin du fichier dialogues_traduits.json"
     )
 

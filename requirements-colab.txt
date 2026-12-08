@@ -1,0 +1,27 @@
+# Dépendances adaptées pour Google Colab (Python 3.11 / 3.12 + PyTorch CUDA préinstallé)
+# Note : torch et torchaudio sont volontairement omis pour conserver la version CUDA de Colab.
+
+# Traitement audio et vidéo
+pydub>=0.25.1
+audioop-lts>=0.2.1; python_version >= "3.13"
+soundfile>=0.12.1
+scipy>=1.11.0
+
+# Séparation voix / musique (Demucs)
+demucs>=4.0.0
+
+# Diarisation & Détection des locuteurs
+speechbrain>=1.0.0
+scikit-learn>=1.3.0
+
+# Transcription & Traduction
+faster-whisper>=1.0.0
+transformers>=4.35.0
+sentencepiece>=0.1.99
+sacremoses>=0.0.53
+
+# Synthèse vocale & Clonage vocal (coqui-tts >= 0.27.2 supporte Python 3.13 et PyTorch récents)
+coqui-tts>=0.27.2
+gTTS>=2.5.0
+python-dotenv>=1.0.0
+

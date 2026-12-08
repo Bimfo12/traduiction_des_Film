@@ -19,6 +19,10 @@ import torch
 import torchaudio
 import soundfile as sf
 from sklearn.cluster import AgglomerativeClustering
+
+if not hasattr(torchaudio, "list_audio_backends"):
+    torchaudio.list_audio_backends = lambda: ["soundfile"]
+
 from speechbrain.inference.speaker import EncoderClassifier
 
 import config
@@ -534,7 +538,8 @@ def separer_acteurs(
 
     # 2. Préparation du modèle SpeechBrain
     print("Chargement du modèle d'empreinte vocale SpeechBrain...")
-    pretrained_cache = config.BASE_DIR / "pretrained_models" / "spkrec-ecapa-voxceleb"
+    pretrained_root = getattr(config, "PRETRAINED_MODELS_DIR", config.BASE_DIR / "pretrained_models")
+    pretrained_cache = pretrained_root / "spkrec-ecapa-voxceleb"
     pretrained_cache.parent.mkdir(parents=True, exist_ok=True)
     speaker_model = EncoderClassifier.from_hparams(
         source=config.SPEECHBRAIN_MODEL_SOURCE,
