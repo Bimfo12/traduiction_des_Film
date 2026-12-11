@@ -1,12 +1,14 @@
 """
-Étape 4 : Synthèse vocale & Clonage de Voix des Acteurs.
+Étape 4 : Synthèse vocale & Clonage de Voix des Acteurs (Multilingue).
 Prend en charge :
-- Google Text-to-Speech (gTTS) comme dans main_via_gpt.py (rapide, voix claire, sans crash)
-- XTTS-v2 pour le clonage vocal avec patch torchaudio/CUDA
+- XTTS-v2 pour le clonage vocal dans les langues supportées (FR, EN, ES, DE, IT, PT, ...)
+- Meta MMS-TTS (ex: facebook/mms-tts-mlg pour le Malgache) via transformers VitsModel
+- Google Text-to-Speech (gTTS) en secours ou si explicitement sélectionné
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Dict, List
 # Permet l'import direct de config quel que soit le dossier d'exécution
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np
 import soundfile as sf
 import torch
 from pydub import AudioSegment
@@ -31,25 +34,42 @@ install_torchaudio_patch()
 
 class VoiceManager:
     """
-    Gestionnaire de synthèse vocale pour les acteurs du film.
-    Supporte XTTS v2 (clonage vocal de l'acteur) et gTTS (Google TTS).
+    Gestionnaire de synthèse vocale multilingue pour les acteurs du film.
+    Supporte :
+    - XTTS v2 (clonage vocal de l'acteur pour les langues supportées)
+    - Meta MMS-TTS (ex: facebook/mms-tts-mlg pour le Malgache)
+    - gTTS (Google TTS)
     """
 
     def __init__(
         self,
         voices: Dict[str, str] | None = None,
-        engine: str = config.TTS_ENGINE,
+        engine: str | None = None,
         model_name: str = config.XTTS_MODEL_NAME,
         gpu: bool = config.USE_CUDA,
-        segments_dir: str | Path | None = None
+        segments_dir: str | Path | None = None,
+        target_lang: str | None = None,
     ):
-        self.engine = engine.lower()
+        self.target_lang = config.resolve_language_code(target_lang or config.TARGET_LANGUAGE)
+        requested_engine = (engine or config.TTS_ENGINE or "auto").lower()
+        self.engine = config.resolve_tts_engine_for_language(requested_engine, self.target_lang)
         self.voices = voices or {}
         self.segments_dir = Path(segments_dir).resolve() if segments_dir else None
+        self.use_gpu = bool(gpu and torch.cuda.is_available())
+        self.device = torch.device("cuda" if self.use_gpu else "cpu")
         self.cloneur = None
         self.xtts = None
+        self._mms_models: Dict[str, tuple] = {}
 
-        if self.engine == "xtts":
+        if self.target_lang == "mg" and requested_engine in ("xtts", "gtts"):
+            print("🇲🇬 Langue cible Malgache détectée : utilisation de facebook/mms-tts-mlg pour le Text-to-Speech.")
+
+        if self.engine == "mms":
+            mms_model_id = config.get_mms_model_for_language(self.target_lang)
+            if not mms_model_id:
+                raise RuntimeError(f"Aucun modèle MMS-TTS trouvé pour la langue '{self.target_lang}'.")
+            self._load_mms_model(mms_model_id)
+        elif self.engine == "xtts":
             print("Chargement du moteur de clonage vocal XTTS v2...")
             try:
                 from clonnage_vocal import CloneurVocalActeur
@@ -57,7 +77,7 @@ class VoiceManager:
                 self.cloneur = CloneurVocalActeur(
                     segments_dir=seg_folder,
                     model_name=model_name,
-                    gpu=gpu
+                    gpu=self.use_gpu
                 )
                 self.xtts = self.cloneur.tts
                 print("✓ Modèle XTTS v2 initialisé pour le clonage de chaque acteur.")
@@ -70,7 +90,7 @@ class VoiceManager:
                     self.xtts = TTS(
                         model_name=model_name,
                         progress_bar=False,
-                        gpu=gpu and torch.cuda.is_available()
+                        gpu=self.use_gpu
                     )
                     print("✓ XTTS v2 direct initialisé.")
                 except Exception as e2:
@@ -79,6 +99,72 @@ class VoiceManager:
                     ) from e2
         else:
             print("✓ Moteur de synthèse vocale : Google Text-to-Speech (gTTS)")
+
+    def _load_mms_model(self, model_id: str) -> tuple:
+        """Charge et met en cache un modèle Meta MMS-TTS (ex: facebook/mms-tts-mlg)."""
+        if model_id in self._mms_models:
+            return self._mms_models[model_id]
+
+        from transformers import AutoTokenizer, VitsModel
+
+        print(f"Chargement du modèle Meta MMS-TTS ({model_id}) sur {self.device}...")
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+        model = VitsModel.from_pretrained(model_id)
+        model.to(self.device)
+        model.eval()
+        self._mms_models[model_id] = (model, tokenizer)
+        sr = int(getattr(model.config, "sampling_rate", 16000))
+        print(f"✓ Modèle MMS-TTS prêt : {model_id} ({sr} Hz)")
+        return model, tokenizer
+
+    @staticmethod
+    def _normalize_text_for_mms(text: str) -> str:
+        """Normalise la ponctuation typographique avant tokenisation VitsTokenizer."""
+        replacements = {
+            "’": "'",
+            "‘": "'",
+            "ʼ": "'",
+            "`": "'",
+            "«": '"',
+            "»": '"',
+            "“": '"',
+            "”": '"',
+            "—": "-",
+            "–": "-",
+            "…": "...",
+        }
+        cleaned = text
+        for src_ch, dst_ch in replacements.items():
+            cleaned = cleaned.replace(src_ch, dst_ch)
+        return re.sub(r"\s+", " ", cleaned).strip()
+
+    def _speak_mms(self, text: str, output_path: Path, language: str) -> Path:
+        """Synthétise la parole avec Meta MMS-TTS (ex: facebook/mms-tts-mlg)."""
+        model_id = config.get_mms_model_for_language(language)
+        if not model_id:
+            raise RuntimeError(f"Aucun modèle MMS-TTS configuré pour la langue '{language}'.")
+
+        model, tokenizer = self._load_mms_model(model_id)
+        cleaned_text = self._normalize_text_for_mms(text)
+        inputs = tokenizer(cleaned_text, return_tensors="pt")
+        if inputs["input_ids"].numel() == 0:
+            alnum_only = re.sub(r"[^\w\s'-]", " ", cleaned_text).strip()
+            inputs = tokenizer(alnum_only, return_tensors="pt")
+        if inputs["input_ids"].numel() == 0:
+            raise ValueError(f"Texte impossible à tokeniser pour {model_id} : {text!r}")
+
+        inputs = {key: val.to(self.device) for key, val in inputs.items()}
+        with torch.no_grad():
+            waveform = model(**inputs).waveform
+
+        audio_np = waveform[0].detach().cpu().float().numpy()
+        if audio_np.size == 0:
+            raise RuntimeError(f"Waveform vide générée par {model_id}.")
+
+        audio_np = np.clip(audio_np, -1.0, 1.0)
+        sampling_rate = int(getattr(model.config, "sampling_rate", 16000))
+        sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
+        return output_path
 
     def register_voice(self, speaker: str, voice_file: str | Path):
         """Enregistre ou met à jour la référence vocale d'un acteur."""
@@ -89,12 +175,14 @@ class VoiceManager:
         speaker: str,
         text: str,
         output_file: str | Path,
-        language: str = config.TARGET_LANGUAGE,
+        language: str | None = None,
         reference_wav: str | Path | None = None
     ) -> Path:
         """
-        Génère un audio français en clonant fidèlement la voix de l'acteur.
-        Utilise en priorité le segment audio original de l'acteur (speaker_wav).
+        Génère un fichier WAV dans la langue cible demandée :
+        - Malgache ('mg') : facebook/mms-tts-mlg
+        - Langues supportées par XTTS : clonage vocal XTTS v2
+        - Autres / gTTS : Meta MMS-TTS ou Google TTS
         """
         output_path = Path(output_file).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,8 +190,17 @@ class VoiceManager:
         if not text or not text.strip():
             raise ValueError("Le texte à synthétiser est vide.")
 
-        # Méthode 1 : Clonage vocal de l'acteur via XTTS v2
-        if self.engine == "xtts":
+        lang_code = config.resolve_language_code(language or self.target_lang)
+        lang_info = config.get_language_info(lang_code)
+        effective_engine = config.resolve_tts_engine_for_language(self.engine, lang_code)
+
+        # Méthode 1 : Meta MMS-TTS (ex: facebook/mms-tts-mlg pour le Malgache)
+        if effective_engine == "mms":
+            return self._speak_mms(text=text, output_path=output_path, language=lang_code)
+
+        # Méthode 2 : Clonage vocal de l'acteur via XTTS v2
+        if effective_engine == "xtts":
+            xtts_lang = lang_info.get("xtts_code") or config.XTTS_LANGUAGE
             # Priorité absolue : référence consolidée de l'acteur
             ref_source = self.voices.get(speaker)
 
@@ -125,7 +222,7 @@ class VoiceManager:
                         text=text,
                         reference_segment=ref_source,
                         output_file=output_path,
-                        language=language,
+                        language=xtts_lang,
                     )
                     return output_path
                 except Exception as e:
@@ -137,7 +234,7 @@ class VoiceManager:
                     self.xtts.tts_to_file(
                         text=text,
                         speaker_wav=ref_source,
-                        language=language,
+                        language=xtts_lang,
                         file_path=str(output_path)
                     )
                     return output_path
@@ -153,9 +250,10 @@ class VoiceManager:
                 f"Aucun extrait de référence valide pour cloner la voix de {speaker}."
             )
 
-        # Méthode 2 : gTTS (Google TTS) en repli
+        # Méthode 3 : gTTS (Google TTS)
+        gtts_lang = lang_info.get("gtts_code") or lang_code
         temp_mp3 = output_path.with_suffix(".mp3")
-        speech = gTTS(text=text, lang=language, slow=False)
+        speech = gTTS(text=text, lang=gtts_lang, slow=False)
         speech.save(str(temp_mp3))
 
         # Convertir en WAV 24kHz mono PCM 16-bit
@@ -387,31 +485,49 @@ def fit_audio_duration(
     return True, final_duration_ms
 
 
+def _infer_target_language(dialogues: List[Dict], target_lang: str | None = None) -> str:
+    """Détermine la langue cible depuis l'argument explicite, les dialogues ou la config."""
+    if target_lang:
+        return config.resolve_language_code(target_lang)
+    for d in dialogues or []:
+        if d.get("target_language"):
+            return config.resolve_language_code(d["target_language"])
+    return config.resolve_language_code(config.TARGET_LANGUAGE)
+
+
 def generer_doublage(
     dialogues: List[Dict],
     speaker_references: Dict[str, str],
     original_audio_path: str | Path,
     output_dir: str | Path,
     final_audio_path: str | Path | None = None,
-    engine: str = config.TTS_ENGINE
+    engine: str | None = None,
+    target_lang: str | None = None,
 ) -> Path:
     """
-    Génère les répliques en français (via gTTS ou XTTS), ajuste leurs durées,
-    et les superpose sur la piste audio complète synchronisée.
+    Génère les répliques doublées dans la langue cible (via XTTS, facebook/mms-tts-mlg ou gTTS),
+    ajuste leurs durées, et les superpose sur la piste audio complète synchronisée.
     """
     output_dir = Path(output_dir).resolve()
     tts_dir = output_dir / "tts"
     tts_dir.mkdir(parents=True, exist_ok=True)
 
+    resolved_target = _infer_target_language(dialogues, target_lang)
+    lang_info = config.get_language_info(resolved_target)
+    lang_tag = resolved_target.upper()
+    effective_engine = config.resolve_tts_engine_for_language(engine or config.TTS_ENGINE, resolved_target)
+
     if final_audio_path is None:
-        final_audio_path = output_dir / "film_francais.wav"
+        default_name = "film_francais.wav" if resolved_target == "fr" else f"film_{resolved_target}.wav"
+        final_audio_path = output_dir / default_name
     else:
         final_audio_path = Path(final_audio_path).resolve()
 
     print("=" * 60)
-    print("🎙️ ÉTAPE 4 : SYNTHÈSE VOCALE & ASSEMBLAGE DE LA BANDE-SON FR")
+    print(f"🎙️ ÉTAPE 4 : SYNTHÈSE VOCALE & ASSEMBLAGE ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
-    print(f"Moteur TTS : {engine.upper()}")
+    print(f"Langue cible : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
+    print(f"Moteur TTS   : {effective_engine.upper()}" + (f" ({config.get_mms_model_for_language(resolved_target)})" if effective_engine == "mms" else ""))
     print(f"Nombre de répliques à doubler : {len(dialogues)}")
     print(f"Acteurs référencés : {len(speaker_references)}")
 
@@ -423,9 +539,10 @@ def generer_doublage(
     # Initialisation de VoiceManager
     voice_manager = VoiceManager(
         voices=speaker_references,
-        engine=engine,
+        engine=effective_engine,
         gpu=config.USE_CUDA,
-        segments_dir=output_dir / "segments"
+        segments_dir=output_dir / "segments",
+        target_lang=resolved_target,
     )
 
     dubbed_segments = []
@@ -438,7 +555,14 @@ def generer_doublage(
     for idx_loop, dialog in enumerate(dialogues):
         idx = dialog["index"]
         speaker = dialog["speaker"]
-        french_text = dialog["french_text"]
+        target_text = (
+            dialog.get("target_text")
+            or dialog.get("malgache_text")
+            or dialog.get("french_text")
+            or ""
+        ).strip()
+        if not target_text:
+            continue
         start_sec = dialog["start"]
         end_sec = dialog["end"]
         duration_sec = dialog["duration"]
@@ -462,14 +586,18 @@ def generer_doublage(
         target_duration_ms = target_sec * 1000.0
 
         print(f"\n[{idx_loop + 1}/{total}] Voix pour {speaker} ({start_sec:.2f}s -> {end_sec:.2f}s, originale {duration_sec:.2f}s, cible {target_sec:.2f}s)")
-        print(f"  Texte FR : \"{french_text[:80]}...\" " if len(french_text) > 80 else f"  Texte FR : \"{french_text}\"")
+        print(
+            f"  Texte {lang_tag} : \"{target_text[:80]}...\" "
+            if len(target_text) > 80
+            else f"  Texte {lang_tag} : \"{target_text}\""
+        )
 
         raw_tts_file = tts_dir / f"tts_{idx:05d}_{speaker}_raw.wav"
         fitted_tts_file = tts_dir / f"tts_{idx:05d}_{speaker}.wav"
         precloned_file = cloned_dir / f"cloned_{idx:05d}_{speaker}.wav"
 
         try:
-            # Fixe une graine aléatoire par acteur pour stabiliser XTTS
+            # Fixe une graine aléatoire par acteur pour stabiliser XTTS / MMS-TTS
             seed = int.from_bytes(speaker.encode("utf-8"), "little") % 2147483647
             torch.manual_seed(seed)
             if torch.cuda.is_available():
@@ -484,26 +612,19 @@ def generer_doublage(
                 print(f"  ✨ Réutilisation de l'audio TTS existant : {raw_tts_file.name}")
                 source_file = raw_tts_file
             else:
-                # Référence audio : toujours priorité à la référence consolidée de l'acteur
-                ref_segment = speaker_references.get(speaker)
-
-                if not ref_segment:
-                    # Fallback uniquement en secours
-                    ref_segment = dialog.get("audio_segment_original")
-
-                if not ref_segment:
+                ref_segment = speaker_references.get(speaker) or dialog.get("audio_segment_original")
+                if voice_manager.engine == "xtts" and not ref_segment:
                     print(f"  ❌ Aucune référence disponible pour {speaker}, réplique ignorée.")
                     continue
 
-                # Enregistre la voix pour le moteur TTS
-                voice_manager.register_voice(speaker, ref_segment)
+                if ref_segment:
+                    voice_manager.register_voice(speaker, ref_segment)
 
-                # Synthèse vocale avec clonage de l'acteur
                 voice_manager.speak(
                     speaker=speaker,
-                    text=french_text,
+                    text=target_text,
                     output_file=raw_tts_file,
-                    language=config.TARGET_LANGUAGE,
+                    language=resolved_target,
                     reference_wav=ref_segment
                 )
                 source_file = raw_tts_file
@@ -537,7 +658,7 @@ def generer_doublage(
                 ),
                 "audio_path": str(fitted_tts_file),
             })
-            print(f"  ✓ Réplique française synchronisée et calée.")
+            print(f"  ✓ Réplique {lang_tag} synchronisée et calée.")
 
         except Exception as e:
             print(f"  ❌ Erreur génération réplique {idx} ({speaker}): {e}")
@@ -550,7 +671,7 @@ def generer_doublage(
             "(si 'get_seq_length' apparaît avec XTTS, installez \"transformers>=4.43.0,<5.0.0\" puis redémarrez le runtime)."
         )
 
-    print(f"\nAssemblage final de la piste audio française ({len(dubbed_segments)} répliques assemblées)...")
+    print(f"\nAssemblage final de la piste audio {lang_info['name']} ({len(dubbed_segments)} répliques assemblées)...")
     final_audio = AudioSegment.silent(duration=total_duration_ms, frame_rate=24000)
 
     dubbed_segments = sorted(dubbed_segments, key=lambda item: (item["start_ms"], item["index"]))
@@ -603,7 +724,7 @@ def generer_doublage(
         final_audio = final_audio.overlay(speech, position=start_ms)
 
     final_audio.export(str(final_audio_path), format="wav")
-    print(f"✅ Bande audio doublée en français prête : {final_audio_path}")
+    print(f"✅ Bande audio doublée ({lang_info['name']}) prête : {final_audio_path}")
     return final_audio_path
 
 
@@ -627,7 +748,12 @@ def _lire_texte_segment(
             return path.read_text(encoding="utf-8").strip()
 
     if dialog_entry:
-        return (dialog_entry.get("french_text") or dialog_entry.get("target_text") or "").strip()
+        return (
+            dialog_entry.get("target_text")
+            or dialog_entry.get("malgache_text")
+            or dialog_entry.get("french_text")
+            or ""
+        ).strip()
     return ""
 
 
@@ -640,9 +766,10 @@ def _synthetiser_voix_normale(
     fallback_audio: str | Path | None,
     tts_dir: Path,
     cloned_dir: Path,
+    target_lang: str | None = None,
 ) -> Path:
     """
-    Génère la voix XTTS/gTTS à sa vitesse NATURELLE (1.0x, sans accélération ni ralentissement),
+    Génère la voix TTS (XTTS, MMS-TTS ou gTTS) à sa vitesse NATURELLE (1.0x, sans accélération ni ralentissement),
     en supprimant uniquement les silences aux extrémités.
     """
     raw_tts_file = tts_dir / f"tts_{idx:05d}_{speaker}_raw.wav"
@@ -663,15 +790,17 @@ def _synthetiser_voix_normale(
         source_file = raw_tts_file
     else:
         ref_segment = speaker_references.get(speaker) or fallback_audio
-        if not ref_segment:
+        if voice_manager.engine == "xtts" and not ref_segment:
             raise RuntimeError(f"Aucune référence vocale disponible pour {speaker}.")
 
-        voice_manager.register_voice(speaker, ref_segment)
+        if ref_segment:
+            voice_manager.register_voice(speaker, ref_segment)
+
         voice_manager.speak(
             speaker=speaker,
             text=text,
             output_file=raw_tts_file,
-            language=config.TARGET_LANGUAGE,
+            language=target_lang or voice_manager.target_lang,
             reference_wav=ref_segment,
         )
         source_file = raw_tts_file
@@ -689,14 +818,15 @@ def generer_doublage_par_segments(
     dialogues: List[Dict],
     speaker_references: Dict[str, str],
     output_dir: str | Path,
-    engine: str = config.TTS_ENGINE,
+    engine: str | None = None,
     music_volume: float = 0.70,
     voice_volume: float = 1.00,
+    target_lang: str | None = None,
 ) -> Path:
     """
-    Nouvelle étape 4 (segment par segment) :
+    Étape 4 (segment par segment) :
     - Récupère les segments vidéo, musique et fichiers texte individuels étape par étape.
-    - Génère la voix XTTS à vitesse normale (1.0x, ni accélérée ni ralentie).
+    - Génère la voix TTS (XTTS v2 ou facebook/mms-tts-mlg pour Malgache ou gTTS) à vitesse normale (1.0x).
     - Fusionne chaque réplique avec sa vidéo (image) et sa musique respective :
       * Si la traduction est plus longue -> étire l'image et la musique.
       * Si la traduction est plus courte -> garde la durée normale du segment.
@@ -717,6 +847,11 @@ def generer_doublage_par_segments(
     video_info = manifest.get("video_info") or {}
     fps_str = str(video_info.get("fps_str") or "25/1")
 
+    resolved_target = _infer_target_language(dialogues, target_lang)
+    lang_info = config.get_language_info(resolved_target)
+    lang_tag = resolved_target.upper()
+    effective_engine = config.resolve_tts_engine_for_language(engine or config.TTS_ENGINE, resolved_target)
+
     texts_dir = output_dir / "texts"
     tts_dir = output_dir / "tts"
     cloned_dir = output_dir / "tts_cloned"
@@ -727,17 +862,23 @@ def generer_doublage_par_segments(
     dialog_by_index: Dict[int, Dict] = {int(d["index"]): d for d in dialogues}
 
     print("=" * 60)
-    print("🎙️ ÉTAPE 4 : DOUBLAGE SEGMENT PAR SEGMENT (VOIX XTTS NORMALE)")
+    print(f"🎙️ ÉTAPE 4 : DOUBLAGE SEGMENT PAR SEGMENT ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
-    print(f"Moteur TTS        : {engine.upper()} (vitesse 1.0x sans altération)")
+    print(f"Langue cible      : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
+    print(
+        f"Moteur TTS        : {effective_engine.upper()}"
+        + (f" ({config.get_mms_model_for_language(resolved_target)})" if effective_engine == "mms" else "")
+        + " (vitesse 1.0x sans altération)"
+    )
     print(f"Segments timeline : {len(entries)}")
     print(f"Acteurs           : {len(speaker_references)}")
 
     voice_manager = VoiceManager(
         voices=speaker_references,
-        engine=engine,
+        engine=effective_engine,
         gpu=config.USE_CUDA,
         segments_dir=output_dir / "segments",
+        target_lang=resolved_target,
     )
 
     use_ducking = bool(getattr(config, "USE_DUCKING", True))
@@ -776,38 +917,39 @@ def generer_doublage_par_segments(
         out_clip = dubbed_seg_dir / f"part_{order:05d}_seg_{idx:05d}_{speaker}.mp4"
 
         dialog_entry = dialog_by_index.get(idx)
-        french_text = _lire_texte_segment(idx, speaker, texts_dir, dialog_entry)
+        target_text = _lire_texte_segment(idx, speaker, texts_dir, dialog_entry)
 
         print(f"\n[{diag_counter}/{total_dialogues}] Segment #{idx} ({speaker}, durée orig: {orig_duration:.2f}s)")
-        if french_text:
-            preview = f"{french_text[:80]}..." if len(french_text) > 80 else french_text
-            print(f"  📝 Texte FR : \"{preview}\"")
+        if target_text:
+            preview = f"{target_text[:80]}..." if len(target_text) > 80 else target_text
+            print(f"  📝 Texte {lang_tag} : \"{preview}\"")
         else:
             print("  (Texte vide : conservation de l'image et de la musique originales)")
 
         voice_wav: Path | None = None
-        if french_text:
+        if target_text:
             try:
                 fallback_audio = (dialog_entry or {}).get("audio_segment_original") or entry.get("audio_path")
                 voice_wav = _synthetiser_voix_normale(
                     voice_manager=voice_manager,
                     idx=idx,
                     speaker=speaker,
-                    text=french_text,
+                    text=target_text,
                     speaker_references=speaker_references,
                     fallback_audio=fallback_audio,
                     tts_dir=tts_dir,
                     cloned_dir=cloned_dir,
+                    target_lang=resolved_target,
                 )
                 voice_dur = get_media_duration(voice_wav)
                 if voice_dur > orig_duration + 0.02:
                     print(
-                        f"  ↔️ Voix XTTS ({voice_dur:.2f}s) > original ({orig_duration:.2f}s) : "
+                        f"  ↔️ Voix {effective_engine.upper()} ({voice_dur:.2f}s) > original ({orig_duration:.2f}s) : "
                         f"étirement vidéo + musique à {voice_dur:.2f}s ({voice_dur / orig_duration:.2f}x)."
                     )
                 else:
                     print(
-                        f"  ✓ Voix XTTS ({voice_dur:.2f}s) ≤ original ({orig_duration:.2f}s) : "
+                        f"  ✓ Voix {effective_engine.upper()} ({voice_dur:.2f}s) ≤ original ({orig_duration:.2f}s) : "
                         f"durée normale conservée ({orig_duration:.2f}s)."
                     )
             except Exception as e:
@@ -841,6 +983,8 @@ def generer_doublage_par_segments(
 
     assembled_manifest = {
         "video_info": video_info,
+        "target_language": resolved_target,
+        "tts_engine": effective_engine,
         "clips": sorted(assembled_entries, key=lambda c: int(c["order"])),
     }
     assembled_manifest_path = output_dir / "assembled_manifest.json"
@@ -857,7 +1001,7 @@ def generer_doublage_par_segments(
 
 if __name__ == "__main__":
     if len(sys.argv) < 4:
-        print("Usage: python step4_voice_cloning.py <dialogues_traduits.json> <speakers_info.json> <audio_original.wav> [audio_sortie.wav]")
+        print("Usage: python step4_voice_cloning.py <dialogues_traduits.json> <speakers_info.json> <audio_original.wav> [audio_sortie.wav] [target_lang]")
         sys.exit(1)
 
     with open(sys.argv[1], "r", encoding="utf-8") as f_d:
@@ -869,5 +1013,6 @@ if __name__ == "__main__":
 
     orig_audio = sys.argv[3]
     out_audio = sys.argv[4] if len(sys.argv) >= 5 else None
+    tgt_lang = sys.argv[5] if len(sys.argv) >= 6 else None
 
-    generer_doublage(d_input, s_refs, orig_audio, Path(sys.argv[1]).parent, out_audio)
+    generer_doublage(d_input, s_refs, orig_audio, Path(sys.argv[1]).parent, out_audio, target_lang=tgt_lang)

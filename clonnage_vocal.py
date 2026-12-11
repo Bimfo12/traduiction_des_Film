@@ -282,8 +282,9 @@ class CloneurVocalActeur:
         for i, d in enumerate(dialogues, start=1):
             idx = d["index"]
             speaker = d["speaker"]
-            french_text = d["french_text"]
+            target_text = d.get("target_text") or d.get("malgache_text") or d.get("french_text", "")
             original_segment = d.get("audio_segment_original")
+            target_lang = d.get("target_language", "fr")
 
             # Référence : soit le segment exact de la réplique, soit le meilleur segment de l'acteur
             ref = original_segment if (original_segment and Path(original_segment).is_file()) else speaker
@@ -293,10 +294,10 @@ class CloneurVocalActeur:
 
             try:
                 self.cloner_voix(
-                    text=french_text,
+                    text=target_text,
                     reference_segment=ref,
                     output_file=out_file,
-                    language="fr"
+                    language=target_lang
                 )
             except Exception as e:
                 print(f"❌ Erreur lors du clonage de la réplique #{idx} : {e}")

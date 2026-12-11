@@ -80,17 +80,29 @@ source venv/bin/activate
 python main.py video.mp4
 ```
 
-### 3. Options avancées du pipeline (`pipeline.py`)
+### 3. Options avancées du pipeline (`pipeline.py`) & Mode Multilingue
 
 ```bash
-# Traduction avec préservation de la musique et moteur gTTS (par défaut, recommandé) :
-python pipeline.py video.mp4
+# Mode interactif (demande la vidéo et la langue cible) :
+python main.py
 
-# Forcer le moteur de clonage vocal XTTS :
-python pipeline.py video.mp4 --tts xtts
+# Lister toutes les langues supportées :
+python main.py --list-languages
+
+# Traduire un film vers le Malgache (utilise NLLB-200 + facebook/mms-tts-mlg pour le TTS) :
+python main.py video.mp4 --target-lang mg
+# (ou : python pipeline.py video.mp4 -t malagasy)
+
+# Traduire un film vers l'Espagnol, l'Anglais, l'Allemand, etc. :
+python pipeline.py video.mp4 --target-lang es
+python pipeline.py video.mp4 --source-lang fr --target-lang en
+
+# Forcer un moteur TTS spécifique ('auto', 'xtts', 'mms', 'gtts') :
+python pipeline.py video.mp4 --target-lang fr --tts xtts
+python pipeline.py video.mp4 --target-lang mg --tts mms
 
 # Reprendre le pipeline à une étape précise (ex: après avoir ajusté dialogues_traduits.json) :
-python pipeline.py video.mp4 --step 4
+python pipeline.py video.mp4 --target-lang mg --step 4
 
 # Spécifier le nombre connu d'acteurs principaux :
 python pipeline.py video.mp4 --speakers 2

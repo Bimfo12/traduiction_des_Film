@@ -168,6 +168,7 @@ def _generer_candidats_marian(
     num_beams: int,
     length_penalty: float,
     max_length: int = 512,
+    forced_bos_token_id: Optional[int] = None,
 ) -> List[Tuple[str, float, bool]]:
     """Génère plusieurs traductions candidates via beam search pour un length_penalty donné."""
     inputs = tokenizer([text], return_tensors="pt", padding=True, truncation=True, max_length=max_length)
@@ -182,13 +183,18 @@ def _generer_candidats_marian(
         "return_dict_in_generate": True,
         "output_scores": True,
     }
+    if forced_bos_token_id is not None:
+        gen_kwargs["forced_bos_token_id"] = forced_bos_token_id
 
     with torch.no_grad():
         try:
             outputs = model.generate(**inputs, **gen_kwargs)
         except TypeError:
             # Repli si un modèle/wrapper n'accepte pas tous les arguments étendus
-            outputs = model.generate(**inputs, max_length=max_length)
+            fallback_kwargs = {"max_length": max_length}
+            if forced_bos_token_id is not None:
+                fallback_kwargs["forced_bos_token_id"] = forced_bos_token_id
+            outputs = model.generate(**inputs, **fallback_kwargs)
 
     return _extraire_candidats_generation(outputs, tokenizer, max_length=max_length)
 
@@ -266,9 +272,10 @@ def traduire_texte_longueur_proche(
     num_beams: int = 6,
     quality_weight: float = 0.35,
     max_length: int = 512,
+    forced_bos_token_id: Optional[int] = None,
 ) -> str:
     """
-    Traduit un texte avec MarianMT en sélectionnant une traduction complète et naturelle
+    Traduit un texte (MarianMT ou NLLB-200) en sélectionnant une traduction complète et naturelle
     dont la longueur est la plus proche possible de celle du texte original.
     """
     if not text or not text.strip() or model is None or tokenizer is None:
@@ -293,6 +300,7 @@ def traduire_texte_longueur_proche(
                 num_beams=num_beams,
                 quality_weight=quality_weight,
                 max_length=max_length,
+                forced_bos_token_id=forced_bos_token_id,
             )
             for morceau in morceaux
         ]
@@ -303,8 +311,11 @@ def traduire_texte_longueur_proche(
     if not match_length or num_beams <= 1:
         inputs = tokenizer([texte_propre], return_tensors="pt", padding=True, truncation=True, max_length=max_length)
         inputs = {key: value.to(device) if hasattr(value, "to") else value for key, value in inputs.items()}
+        gen_kwargs = {"max_length": max_length}
+        if forced_bos_token_id is not None:
+            gen_kwargs["forced_bos_token_id"] = forced_bos_token_id
         with torch.no_grad():
-            translated = model.generate(**inputs, max_length=max_length)
+            translated = model.generate(**inputs, **gen_kwargs)
         seq = translated.sequences[0] if hasattr(translated, "sequences") else translated[0]
         return tokenizer.decode(seq, skip_special_tokens=True).strip()
 
@@ -322,11 +333,18 @@ def traduire_texte_longueur_proche(
 
     stock: Dict[str, Dict] = {}
 
-    # Passe 1 : léger biais de concision (le français étant souvent ~15-25 % plus long que l'anglais)
+    # Passe 1 : léger biais de concision pour garder un débit adapté au doublage
     passe1 = _enregistrer_passe_candidats(
         stock,
         _generer_candidats_marian(
-            model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=0.6, max_length=max_length
+            model,
+            tokenizer,
+            texte_propre,
+            device,
+            num_beams=num_beams,
+            length_penalty=0.6,
+            max_length=max_length,
+            forced_bos_token_id=forced_bos_token_id,
         ),
         original=texte_propre,
         pass_penalty=0.0,
@@ -342,7 +360,14 @@ def traduire_texte_longueur_proche(
             passe2 = _enregistrer_passe_candidats(
                 stock,
                 _generer_candidats_marian(
-                    model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=-0.2, max_length=max_length
+                    model,
+                    tokenizer,
+                    texte_propre,
+                    device,
+                    num_beams=num_beams,
+                    length_penalty=-0.2,
+                    max_length=max_length,
+                    forced_bos_token_id=forced_bos_token_id,
                 ),
                 original=texte_propre,
                 pass_penalty=0.04,
@@ -354,7 +379,14 @@ def traduire_texte_longueur_proche(
                 _enregistrer_passe_candidats(
                     stock,
                     _generer_candidats_marian(
-                        model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=-0.6, max_length=max_length
+                        model,
+                        tokenizer,
+                        texte_propre,
+                        device,
+                        num_beams=num_beams,
+                        length_penalty=-0.6,
+                        max_length=max_length,
+                        forced_bos_token_id=forced_bos_token_id,
                     ),
                     original=texte_propre,
                     pass_penalty=0.08,
@@ -364,7 +396,14 @@ def traduire_texte_longueur_proche(
             _enregistrer_passe_candidats(
                 stock,
                 _generer_candidats_marian(
-                    model, tokenizer, texte_propre, device, num_beams=num_beams, length_penalty=1.4, max_length=max_length
+                    model,
+                    tokenizer,
+                    texte_propre,
+                    device,
+                    num_beams=num_beams,
+                    length_penalty=1.4,
+                    max_length=max_length,
+                    forced_bos_token_id=forced_bos_token_id,
                 ),
                 original=texte_propre,
                 pass_penalty=0.04,
@@ -377,26 +416,30 @@ def traduire_texte_longueur_proche(
     )
 
 
-def generer_fichier_texte_malgache(dialogues: List[Dict], txt_path: Path) -> Path:
+def generer_fichier_texte_traduction(
+    dialogues: List[Dict],
+    txt_path: Path,
+    target_lang: str = "mg",
+) -> Path:
     """
-    Génère un fichier texte propre et lisible pour la traduction en malgache.
-    Laisse la ligne 'MG: ' vide pour que l'utilisateur puisse la compléter manuellement,
-    ou préserve le texte déjà saisi si disponible.
+    Génère un fichier texte propre et lisible pour la traduction manuelle vers `target_lang`.
+    Préserve le texte déjà saisi si disponible.
     """
     txt_path = Path(txt_path).resolve()
     txt_path.parent.mkdir(parents=True, exist_ok=True)
+    lang_info = config.get_language_info(target_lang)
+    tag = "MG" if lang_info["code"] == "mg" else lang_info["code"].upper()
 
     lignes = [
         "# ==============================================================================",
-        "# 🇲🇬 FICHIER DE TRADUCTION EN MALGACHE DES RÉPLIQUES DU FILM",
+        f"# {lang_info['flag']} FICHIER DE TRADUCTION ({lang_info['name'].upper()}) DES RÉPLIQUES DU FILM",
         "# ==============================================================================",
         "# INSTRUCTIONS :",
-        "# 1. Complétez votre traduction en malgache sur la ligne 'MG: ' pour chaque réplique.",
+        f"# 1. Complétez votre traduction sur la ligne '{tag}: ' pour chaque réplique.",
         "# 2. Vous pouvez écouter l'audio original dans le dossier 'segments/' de votre workspace.",
         "# 3. Ne modifiez pas les lignes d'en-tête [REPLIQUE ...] ni 'ORIGINAL:'.",
         "# 4. Une fois terminé, enregistrez ce fichier et lancez la commande suivante :",
-        "#      python main.py <nom_video> --continuer",
-        "#    (ou : python pipeline.py <nom_video> --step 4)",
+        "#      python pipeline.py <nom_video> --step 4",
         "# ==============================================================================\n",
     ]
 
@@ -407,27 +450,32 @@ def generer_fichier_texte_malgache(dialogues: List[Dict], txt_path: Path) -> Pat
         end = d["end"]
         duration = d["duration"]
         orig_text = d.get("original_text", "").strip()
-        mg_text = d.get("malgache_text") or d.get("target_text") or ""
+        tgt_text = d.get("target_text") or d.get("malgache_text") or d.get("french_text") or ""
 
-        # Nom du fichier audio de la réplique
         audio_ref = Path(d.get("audio_segment_original", "")).name if d.get("audio_segment_original") else ""
 
         lignes.append(f"[REPLIQUE {idx:05d}] [{start:06.2f}s -> {end:06.2f}s] (Durée: {duration:.2f}s) Acteur: {speaker}")
         if audio_ref:
             lignes.append(f"AUDIO: {audio_ref}")
         lignes.append(f"ORIGINAL: {orig_text}")
-        lignes.append(f"MG: {mg_text.strip()}\n")
+        lignes.append(f"{tag}: {tgt_text.strip()}\n")
 
     txt_path.write_text("\n".join(lignes), encoding="utf-8")
     return txt_path
 
 
+def generer_fichier_texte_malgache(dialogues: List[Dict], txt_path: Path) -> Path:
+    """Rétrocompatibilité : génère le fichier texte manuel pour le malgache."""
+    return generer_fichier_texte_traduction(dialogues, txt_path, target_lang="mg")
+
+
 def synchroniser_dialogues_depuis_txt(
     txt_path: Path,
-    json_path: Optional[Path] = None
+    json_path: Optional[Path] = None,
+    target_lang: Optional[str] = None,
 ) -> Tuple[List[Dict], int, int]:
     """
-    Lit le fichier texte 'dialogues_malgache.txt' complété par l'utilisateur,
+    Lit un fichier texte de traduction complété par l'utilisateur,
     met à jour les dialogues et synchronise 'dialogues_traduits.json'.
 
     Retourne :
@@ -435,7 +483,7 @@ def synchroniser_dialogues_depuis_txt(
     """
     txt_path = Path(txt_path).resolve()
     if not txt_path.is_file():
-        raise FileNotFoundError(f"Fichier de dialogues malgache introuvable : {txt_path}")
+        raise FileNotFoundError(f"Fichier de dialogues introuvable : {txt_path}")
 
     # Charger le JSON existant s'il existe pour conserver les métadonnées audio
     base_dialogues: Dict[int, Dict] = {}
@@ -449,20 +497,21 @@ def synchroniser_dialogues_depuis_txt(
 
     content = txt_path.read_text(encoding="utf-8")
 
-    # Regex pour extraire chaque bloc de réplique
+    # Regex pour extraire chaque bloc de réplique (supporte MG:, FR:, EN:, TRAD:, etc.)
     pattern = re.compile(
         r"\[REPLIQUE\s+(\d+)\]"
         r"(?:.*?\[([\d\.]+)s\s*->\s*([\d\.]+)s\])?"
         r"(?:.*?Acteur:\s*([A-Za-z0-9_]+))?"
         r"(?:.*?AUDIO:\s*([^\n]+))?"
         r".*?ORIGINAL:\s*([^\n]*)"
-        r".*?MG:\s*([^\n]*)",
+        r".*?(?:MG|TRAD|[A-Z]{2,5}(?:-[A-Z]{2})?):\s*([^\n]*)",
         re.DOTALL
     )
 
     updated_dialogues = []
     nb_completes = 0
     nb_vides = 0
+    resolved_target = config.resolve_language_code(target_lang or config.TARGET_LANGUAGE)
 
     for match in pattern.finditer(content):
         idx = int(match.group(1))
@@ -471,20 +520,19 @@ def synchroniser_dialogues_depuis_txt(
         speaker_str = match.group(4)
         audio_name = match.group(5)
         orig_text = match.group(6).strip()
-        mg_text = match.group(7).strip()
+        tgt_text = match.group(7).strip()
 
-        # Récupérer l'élément de base ou reconstruire
         base = base_dialogues.get(idx, {})
         start = float(start_str) if start_str else base.get("start", 0.0)
         end = float(end_str) if end_str else base.get("end", 0.0)
         duration = round(end - start, 3) if end > start else base.get("duration", 0.0)
-        speaker = speaker_str if speaker_str else base.get("speaker", f"V1")
+        speaker = speaker_str if speaker_str else base.get("speaker", "V1")
 
         audio_path = base.get("audio_segment_original")
         if not audio_path and audio_name:
             audio_path = str(txt_path.parent / "segments" / audio_name.strip())
 
-        if mg_text:
+        if tgt_text:
             nb_completes += 1
         else:
             nb_vides += 1
@@ -497,16 +545,16 @@ def synchroniser_dialogues_depuis_txt(
             "duration": round(duration, 3),
             "audio_segment_original": audio_path,
             "original_text": orig_text or base.get("original_text", ""),
-            "malgache_text": mg_text,
-            "target_text": mg_text,
-            "french_text": mg_text,  # Rétrocompatibilité avec les étapes suivantes
+            "target_language": base.get("target_language", resolved_target),
+            "target_text": tgt_text,
+            "french_text": tgt_text,  # Rétrocompatibilité avec les étapes suivantes
         }
+        if entry["target_language"] == "mg":
+            entry["malgache_text"] = tgt_text
         updated_dialogues.append(entry)
 
-    # Trier par start
     updated_dialogues = sorted(updated_dialogues, key=lambda d: (d["start"], d["index"]))
 
-    # Synchroniser dans le JSON si un chemin est fourni
     if json_path:
         json_path = Path(json_path).resolve()
         with open(json_path, "w", encoding="utf-8") as f:
@@ -571,7 +619,8 @@ def _preparer_cuda12_pour_whisper() -> bool:
 
 class TranscripteurTraducteur:
     """
-    Gère la transcription audio (Faster-Whisper) et la traduction (manuelle ou automatique).
+    Gère la transcription audio (Faster-Whisper) et la traduction multilingue
+    (NLLB-200 multilingue, MarianMT pour EN->FR, ou manuelle).
     """
 
     def __init__(
@@ -582,11 +631,22 @@ class TranscripteurTraducteur:
         compute_type: str = config.WHISPER_COMPUTE_TYPE,
         source_lang: str = config.SOURCE_LANGUAGE,
         target_lang: str = config.TARGET_LANGUAGE,
+        translation_engine: str = getattr(config, "TRANSLATION_ENGINE", "auto"),
+        multilingual_model_name: str = getattr(config, "MULTILINGUAL_TRANSLATION_MODEL", "facebook/nllb-200-distilled-600M"),
+        manual_mode: Optional[bool] = None,
     ):
         self.whisper_model_size = whisper_model_size
         self.device = device
-        self.source_lang = source_lang
-        self.target_lang = target_lang
+        self.torch_device = torch.device(device)
+        self.source_lang = (
+            "auto"
+            if not source_lang or str(source_lang).strip().lower() == "auto"
+            else config.resolve_language_code(source_lang)
+        )
+        self.target_lang = config.resolve_language_code(target_lang)
+        self.translation_engine = (translation_engine or "auto").strip().lower()
+        self.multilingual_model_name = multilingual_model_name
+        self.manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
 
         whisper_device = device
         whisper_compute = compute_type
@@ -606,26 +666,54 @@ class TranscripteurTraducteur:
 
         self.translator = None
         self.tokenizer = None
+        self.nllb_model = None
+        self.nllb_tokenizer = None
 
-        # Modèle MarianMT uniquement si traduction automatique demandée vers le français
-        if not getattr(config, "MANUAL_TRANSLATION", False) and target_lang == "fr":
-            try:
-                from transformers import MarianMTModel, MarianTokenizer
-                print(f"Chargement du modèle de traduction automatique MarianMT ({translation_model_name})...")
-                self.tokenizer = MarianTokenizer.from_pretrained(translation_model_name)
-                self.translator = MarianMTModel.from_pretrained(translation_model_name)
-                self.torch_device = torch.device(device)
-                self.translator.to(self.torch_device)
-                print("✓ MarianMT chargé.")
-            except Exception as e:
-                print(f"⚠️ MarianMT non disponible ({e}), repli sur la traduction manuelle.")
+        if not self.manual_mode:
+            use_marian = (
+                self.translation_engine == "marian"
+                or (
+                    self.translation_engine == "auto"
+                    and self.target_lang == "fr"
+                    and self.source_lang in ("auto", "en")
+                )
+            )
+            if use_marian:
+                try:
+                    from transformers import MarianMTModel, MarianTokenizer
+                    print(f"Chargement du modèle de traduction MarianMT ({translation_model_name})...")
+                    self.tokenizer = MarianTokenizer.from_pretrained(translation_model_name)
+                    self.translator = MarianMTModel.from_pretrained(translation_model_name)
+                    self.translator.to(self.torch_device)
+                    print("✓ MarianMT chargé.")
+                except Exception as e:
+                    print(f"⚠️ MarianMT non disponible ({e}), bascule vers NLLB-200 multilingue.")
+                    self._charger_nllb()
+            else:
+                self._charger_nllb()
+
+    def _charger_nllb(self) -> bool:
+        """Charge le modèle multilingue NLLB-200 (200 langues dont Malgache plt_Latn)."""
+        if self.nllb_model is not None and self.nllb_tokenizer is not None:
+            return True
+        try:
+            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+            print(f"Chargement du modèle de traduction multilingue NLLB-200 ({self.multilingual_model_name})...")
+            self.nllb_tokenizer = AutoTokenizer.from_pretrained(self.multilingual_model_name)
+            self.nllb_model = AutoModelForSeq2SeqLM.from_pretrained(self.multilingual_model_name)
+            self.nllb_model.to(self.torch_device)
+            self.nllb_model.eval()
+            print("✓ NLLB-200 multilingue chargé avec succès.")
+            return True
+        except Exception as e:
+            print(f"⚠️ NLLB-200 non disponible ({e}), repli sur le texte original / mode manuel.")
+            return False
 
     def transcrire_audio(self, audio_path: str | Path) -> Tuple[str, str]:
         """
         Transcrit un segment audio.
-        Détecte automatiquement si la langue parlée est le Français ou l'Anglais
-        si source_lang est 'auto'.
-        
+        Détecte automatiquement la langue parlée si source_lang est 'auto'.
+
         Retourne : (texte_transcrit, langue_detectee)
         """
         lang_param = None if (not self.source_lang or self.source_lang.lower() == "auto") else self.source_lang
@@ -663,24 +751,70 @@ class TranscripteurTraducteur:
         detected_lang = getattr(info, "language", self.source_lang or "inconnu")
         return " ".join(texts).strip(), detected_lang
 
-    def traduire_texte(self, text: str) -> str:
+    def _get_nllb_forced_bos_id(self, tgt_nllb: str) -> Optional[int]:
+        if self.nllb_tokenizer is None:
+            return None
+        lang_map = getattr(self.nllb_tokenizer, "lang_code_to_id", None)
+        if isinstance(lang_map, dict) and tgt_nllb in lang_map:
+            return int(lang_map[tgt_nllb])
+        tok_id = self.nllb_tokenizer.convert_tokens_to_ids(tgt_nllb)
+        return int(tok_id) if tok_id is not None else None
+
+    def traduire_texte(self, text: str, detected_source_lang: Optional[str] = None) -> str:
         """
-        Traduit automatiquement avec MarianMT en privilégiant une longueur proche
-        du texte original, ou retourne une chaîne vide si indisponible.
+        Traduit automatiquement le texte vers `self.target_lang` en privilégiant
+        une longueur proche du texte original.
         """
-        if not text or not text.strip() or self.translator is None or self.tokenizer is None:
+        if not text or not text.strip():
             return ""
 
-        return traduire_texte_longueur_proche(
-            text=text,
-            tokenizer=self.tokenizer,
-            model=self.translator,
-            device=self.torch_device,
-            match_length=getattr(config, "TRANSLATION_MATCH_LENGTH", True),
-            tolerance=float(getattr(config, "TRANSLATION_LENGTH_TOLERANCE", 0.15)),
-            num_beams=int(getattr(config, "TRANSLATION_NUM_BEAMS", 6)),
-            quality_weight=float(getattr(config, "TRANSLATION_LENGTH_QUALITY_WEIGHT", 0.35)),
-        )
+        effective_src = detected_source_lang if self.source_lang == "auto" else self.source_lang
+        src_canonical = config.resolve_language_code(effective_src, default=effective_src or "en") if effective_src else "en"
+        if src_canonical == self.target_lang:
+            return text.strip()
+
+        match_len = getattr(config, "TRANSLATION_MATCH_LENGTH", True)
+        tolerance = float(getattr(config, "TRANSLATION_LENGTH_TOLERANCE", 0.15))
+        num_beams = int(getattr(config, "TRANSLATION_NUM_BEAMS", 6))
+        quality_weight = float(getattr(config, "TRANSLATION_LENGTH_QUALITY_WEIGHT", 0.35))
+
+        # Cas 1 : MarianMT chargé pour EN -> FR
+        if (
+            self.translator is not None
+            and self.tokenizer is not None
+            and self.target_lang == "fr"
+            and (src_canonical == "en" or self.translation_engine == "marian")
+        ):
+            return traduire_texte_longueur_proche(
+                text=text,
+                tokenizer=self.tokenizer,
+                model=self.translator,
+                device=self.torch_device,
+                match_length=match_len,
+                tolerance=tolerance,
+                num_beams=num_beams,
+                quality_weight=quality_weight,
+            )
+
+        # Cas 2 : NLLB-200 multilingue (toutes les autres langues dont Malgache plt_Latn)
+        if self._charger_nllb() and self.nllb_model is not None and self.nllb_tokenizer is not None:
+            src_nllb = config.get_nllb_code(src_canonical, fallback="eng_Latn")
+            tgt_nllb = config.get_nllb_code(self.target_lang)
+            self.nllb_tokenizer.src_lang = src_nllb
+            forced_bos_id = self._get_nllb_forced_bos_id(tgt_nllb)
+            return traduire_texte_longueur_proche(
+                text=text,
+                tokenizer=self.nllb_tokenizer,
+                model=self.nllb_model,
+                device=self.torch_device,
+                match_length=match_len,
+                tolerance=tolerance,
+                num_beams=num_beams,
+                quality_weight=quality_weight,
+                forced_bos_token_id=forced_bos_id,
+            )
+
+        return ""
 
 
 def transcrire_et_traduire(
@@ -690,51 +824,54 @@ def transcrire_et_traduire(
     whisper_model_size: str = config.WHISPER_MODEL,
     source_lang: str = config.SOURCE_LANGUAGE,
     target_lang: str = config.TARGET_LANGUAGE,
+    translation_engine: str = getattr(config, "TRANSLATION_ENGINE", "auto"),
+    manual_mode: Optional[bool] = None,
 ) -> List[Dict]:
     """
-    Parcourt chaque segment audio, transcrit les paroles originales (FR ou EN),
-    puis prépare le fichier texte pour la complétion des paroles en malgache.
-
-    Args:
-        segments_data: Liste des segments issus de l'étape 2.
-        output_dir: Dossier de travail.
-
-    Returns:
-        Liste des segments préparés.
+    Parcourt chaque segment audio, transcrit les paroles originales,
+    puis traduit automatiquement vers `target_lang` (ou prépare un fichier manuel).
     """
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    json_path = output_dir / "dialogues_traduits.json"
-    txt_path = output_dir / getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
+    target_lang = config.resolve_language_code(target_lang)
+    lang_info = config.get_language_info(target_lang)
+    lang_tag = target_lang.upper()
+    manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
 
-    manual_mode = getattr(config, "MANUAL_TRANSLATION", False)
+    json_path = output_dir / "dialogues_traduits.json"
+    if target_lang == "mg":
+        txt_filename = getattr(config, "DIALOGUES_MALGACHE_TXT", "dialogues_malgache.txt")
+    else:
+        txt_filename = f"dialogues_{target_lang}.txt"
+    txt_path = output_dir / txt_filename
 
     print("=" * 60)
     if manual_mode:
-        print("📝 ÉTAPE 3 : TRANSCRIPTION & PRÉPARATION DE LA TRADUCTION MALGACHE")
+        print(f"📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION MANUELLE ({lang_info['flag']} {lang_info['name'].upper()})")
         print("=" * 60)
-        print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
-        print(f"Langue cible           : Malgache ({target_lang})")
-        print("Mode de traduction     : Manuel (paroles en malgache laissées vides à compléter)")
+        print(f"Langue source demandée : {source_lang} (détection auto si 'auto')")
+        print(f"Langue cible           : {lang_info['flag']} {lang_info['name']} ({target_lang})")
+        print("Mode de traduction     : Manuel (répliques laissées vides à compléter)")
     else:
-        print("📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION AUTOMATIQUE EN FRANÇAIS")
+        print(f"📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION AUTOMATIQUE ({lang_info['flag']} {lang_info['name'].upper()})")
         print("=" * 60)
-        print(f"Langue source demandée : {source_lang} (détection automatique du Français/Anglais si 'auto')")
-        print(f"Langue cible           : Français ({target_lang})")
-        print(f"Mode de traduction     : Automatique ({getattr(config, 'TRANSLATION_MODEL', 'MarianMT')})")
+        print(f"Langue source demandée : {source_lang} (détection auto si 'auto')")
+        print(f"Langue cible           : {lang_info['flag']} {lang_info['name']} ({target_lang} / {lang_info['nllb_code']})")
+        print(f"Moteur de traduction   : {translation_engine.upper()}")
     print(f"Segments à traiter     : {len(segments_data)}")
 
     # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
-    existing_mg_texts: Dict[int, str] = {}
+    existing_manual_texts: Dict[int, str] = {}
     if manual_mode and txt_path.is_file():
         try:
-            prev_dialogues, _, _ = synchroniser_dialogues_depuis_txt(txt_path)
+            prev_dialogues, _, _ = synchroniser_dialogues_depuis_txt(txt_path, target_lang=target_lang)
             for d in prev_dialogues:
-                if d.get("malgache_text"):
-                    existing_mg_texts[d["index"]] = d["malgache_text"]
-            if existing_mg_texts:
-                print(f"✨ {len(existing_mg_texts)} traduction(s) malgache(s) préexistante(s) conservée(s).")
+                val = d.get("target_text") or d.get("malgache_text")
+                if val:
+                    existing_manual_texts[d["index"]] = val
+            if existing_manual_texts:
+                print(f"✨ {len(existing_manual_texts)} traduction(s) préexistante(s) conservée(s).")
         except Exception as e:
             print(f"⚠️ Note sur fichier texte existant : {e}")
 
@@ -742,7 +879,9 @@ def transcrire_et_traduire(
         whisper_model_size=whisper_model_size,
         device=device,
         source_lang=source_lang,
-        target_lang=target_lang
+        target_lang=target_lang,
+        translation_engine=translation_engine,
+        manual_mode=manual_mode,
     )
 
     texts_dir = output_dir / "texts"
@@ -771,31 +910,32 @@ def transcrire_et_traduire(
 
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
-        # 2. Traduction automatique en français OU mode manuel
+        # 2. Traduction automatique vers `target_lang` OU mode manuel
         if manual_mode:
-            target_text = existing_mg_texts.get(idx, "")
+            target_text = existing_manual_texts.get(idx, "")
             if target_text:
-                print(f"  🇲🇬 [MG déjà renseigné] : \"{target_text}\"")
+                print(f"  {lang_info['flag']} [{lang_tag} déjà renseigné] : \"{target_text}\"")
             else:
-                print(f"  🇲🇬 [MG laissé vide] : (à compléter dans {txt_path.name})")
+                print(f"  {lang_info['flag']} [{lang_tag} laissé vide] : (à compléter dans {txt_path.name})")
         else:
-            if lang_detected and lang_detected.lower().startswith("fr"):
+            detected_canonical = config.resolve_language_code(lang_detected, default=lang_detected.lower())
+            if detected_canonical == target_lang:
                 target_text = original_text
-                print(f"  🇫🇷 [FR déjà en français] : \"{target_text}\"")
+                print(f"  {lang_info['flag']} [{lang_tag} déjà dans la langue cible] : \"{target_text}\"")
             else:
-                target_text = trans_engine.traduire_texte(original_text) or original_text
+                target_text = trans_engine.traduire_texte(original_text, detected_source_lang=lang_detected) or original_text
                 orig_len = _longueur_texte_effective(original_text)
                 target_len = _longueur_texte_effective(target_text)
                 ratio = (target_len / orig_len) if orig_len > 0 else 1.0
                 print(
-                    f"  🇫🇷 [FR traduit] ({orig_len} → {target_len} car., {ratio:.2f}x) : "
+                    f"  {lang_info['flag']} [{lang_tag} traduit] ({orig_len} → {target_len} car., {ratio:.2f}x) : "
                     f"\"{target_text}\""
                 )
 
-        # Un fichier texte dédié par segment audio à traduire (même nombre que les segments audio/vidéo/musique)
+        # Un fichier texte dédié par segment audio à traduire
         seg_text_file.write_text(target_text.strip(), encoding="utf-8")
 
-        dialogues.append({
+        entry = {
             "index": idx,
             "speaker": speaker,
             "start": start,
@@ -805,34 +945,38 @@ def transcrire_et_traduire(
             "video_segment_path": seg.get("video_segment_path"),
             "music_segment_path": seg.get("music_segment_path"),
             "text_file": str(seg_text_file),
+            "original_language": lang_detected,
             "original_text": original_text,
-            "malgache_text": target_text,
+            "target_language": target_lang,
             "target_text": target_text,
-            "french_text": target_text,
-        })
+            "french_text": target_text,  # Rétrocompatibilité
+        }
+        if target_lang == "mg":
+            entry["malgache_text"] = target_text
+        dialogues.append(entry)
 
     # Sauvegarde des dialogues en JSON (et en TXT si mode manuel)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(dialogues, f, ensure_ascii=False, indent=2)
 
     if manual_mode:
-        generer_fichier_texte_malgache(dialogues, txt_path)
+        generer_fichier_texte_traduction(dialogues, txt_path, target_lang=target_lang)
+        tag = "MG" if target_lang == "mg" else lang_tag
         print("\n" + "=" * 70)
-        print("✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE EN MALGACHE PRÊT !")
+        print(f"✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE ({lang_info['name'].upper()}) PRÊT !")
         print("=" * 70)
         print(f"📄 Fichier texte à compléter :")
         print(f"   👉 {txt_path}")
         print("\n📌 PROCÉDURE À SUIVRE :")
         print("  1. Ouvrez le fichier ci-dessus avec votre éditeur de texte.")
-        print("  2. Pour chaque réplique, écrivez la traduction en malgache après 'MG: '.")
+        print(f"  2. Pour chaque réplique, écrivez la traduction après '{tag}: '.")
         print("  3. Enregistrez les modifications du fichier.")
         print("  4. Lancez ensuite la commande suivante dans le terminal pour continuer :")
-        print(f"     👉 python main.py <nom_de_la_video> --continuer")
-        print(f"     (ou : python pipeline.py <nom_de_la_video> --step 4)")
+        print(f"     👉 python pipeline.py <nom_de_la_video> --target-lang {target_lang} --step 4")
         print("=" * 70 + "\n")
     else:
         print("\n" + "=" * 70)
-        print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en français !")
+        print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en {lang_info['name']} ({lang_tag}) !")
         print(f"📄 Fichier JSON généré : {json_path}")
         print(f"📝 Fichiers texte individuels ({len(segments_data)}) : {texts_dir}")
         print("=" * 70 + "\n")
@@ -842,13 +986,14 @@ def transcrire_et_traduire(
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python step3_translation.py <chemin_segments_info.json> [dossier_sortie]")
+        print("Usage: python step3_translation.py <chemin_segments_info.json> [dossier_sortie] [target_lang]")
         sys.exit(1)
 
     json_in = Path(sys.argv[1])
     out_dir = sys.argv[2] if len(sys.argv) >= 3 else json_in.parent
+    tgt_lang = sys.argv[3] if len(sys.argv) >= 4 else config.TARGET_LANGUAGE
 
     with open(json_in, "r", encoding="utf-8") as f_in:
         segments_input = json.load(f_in)
 
-    transcrire_et_traduire(segments_input, out_dir)
+    transcrire_et_traduire(segments_input, out_dir, target_lang=tgt_lang)

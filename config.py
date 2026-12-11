@@ -43,17 +43,17 @@ MERGE_GAP_SECONDS = 0.80
 MIN_SEGMENT_SECONDS = 0.70
 
 # ---------------------------------------------------------------------------
-# Étape 3 : Transcription (Whisper) & Traduction (Malgache / Manuelle)
+# Étape 3 : Transcription (Whisper) & Traduction Multilingue
 # ---------------------------------------------------------------------------
-# Langue source de la vidéo : "auto" (détecte automatiquement le français ou l'anglais), ou "fr", "en"
+# Langue source de la vidéo : "auto" (détection automatique via Whisper) ou code langue ("en", "fr", "mg", ...)
 SOURCE_LANGUAGE = "auto"
 
-# Langue cible : Français ("fr")
+# Langue cible par défaut : "fr" (Français), "mg" (Malgache), "en" (Anglais), "es", etc.
 TARGET_LANGUAGE = "fr"
 
-# Mode de traduction manuelle : si True, génère le fichier texte avec les répliques
-# malgaches laissées vides afin que l'utilisateur puisse les compléter manuellement.
-# Si False, traduit automatiquement les dialogues en français (TARGET_LANGUAGE).
+# Mode de traduction manuelle : si True, génère un fichier texte avec les répliques
+# laissées vides afin que l'utilisateur puisse les compléter manuellement.
+# Si False, traduit automatiquement les dialogues vers TARGET_LANGUAGE.
 MANUAL_TRANSLATION = False
 DIALOGUES_MALGACHE_TXT = "dialogues_malgache.txt"
 
@@ -62,7 +62,12 @@ WHISPER_MODEL = "small"
 WHISPER_COMPUTE_TYPE = "float16" if USE_CUDA else "int8"
 WHISPER_BEAM_SIZE = 5
 
-# Modèle de traduction automatique (optionnel, utilisé uniquement si MANUAL_TRANSLATION est False)
+# Moteur de traduction automatique :
+# - "auto"   : MarianMT pour EN->FR (rapide) et NLLB-200 multilingue pour toutes les autres paires (y compris Malgache)
+# - "nllb"   : force NLLB-200 (200 langues, dont Malgache plt_Latn)
+# - "marian" : force MarianMT (TRANSLATION_MODEL)
+TRANSLATION_ENGINE = "auto"
+MULTILINGUAL_TRANSLATION_MODEL = "facebook/nllb-200-distilled-600M"
 TRANSLATION_MODEL = "Helsinki-NLP/opus-mt-en-fr"
 
 # Contrôle de longueur de la traduction (pour garder une longueur proche du texte original)
@@ -72,18 +77,412 @@ TRANSLATION_NUM_BEAMS = 6
 TRANSLATION_LENGTH_QUALITY_WEIGHT = 0.35
 
 # ---------------------------------------------------------------------------
-# Étape 4 : Synthèse vocale & Clonage de Voix
+# Étape 4 : Synthèse vocale & Clonage de Voix (Multilingue)
 # ---------------------------------------------------------------------------
-# "xtts" (clonage vocal de l'acteur via XTTS v2) ou "gtts" (Google TTS, supporte 'mg')
-TTS_ENGINE = "xtts"
+# "auto" (XTTS si la langue est supportée, facebook/mms-tts-mlg pour Malgache, sinon MMS/gTTS),
+# "xtts" (clonage vocal via XTTS v2), "mms" (Meta MMS-TTS, ex: facebook/mms-tts-mlg), ou "gtts"
+TTS_ENGINE = "auto"
 XTTS_MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
-# Pour XTTS, 'mg' n'étant pas une langue native du modèle, on utilise 'fr' ou 'it'
-# pour la prononciation phonétique latine fluide de l'alphabet malgache
 XTTS_LANGUAGE = "fr"
+MMS_TTS_MODELS = {
+    "mg": "facebook/mms-tts-mlg",
+}
 TTS_SAMPLE_RATE = 24000
 TTS_MIN_SPEED = 0.95
 TTS_MAX_SPEED = 1.12
 REUSE_TTS_CACHE = False
+
+# ---------------------------------------------------------------------------
+# Registre Multilingue (Langues cibles & codes NLLB-200 / XTTS / gTTS / MMS)
+# ---------------------------------------------------------------------------
+SUPPORTED_LANGUAGES = {
+    "fr": {
+        "name": "Français",
+        "flag": "🇫🇷",
+        "nllb_code": "fra_Latn",
+        "iso3": "fra",
+        "xtts_code": "fr",
+        "gtts_code": "fr",
+        "mms_model": "facebook/mms-tts-fra",
+        "aliases": ["fr", "fra", "fre", "francais", "français", "french", "vf", "fra_latn"],
+    },
+    "mg": {
+        "name": "Malgache (Malagasy)",
+        "flag": "🇲🇬",
+        "nllb_code": "plt_Latn",
+        "iso3": "mlg",
+        "xtts_code": None,
+        "gtts_code": None,
+        "mms_model": "facebook/mms-tts-mlg",
+        "aliases": ["mg", "mlg", "malgache", "malagasy", "plt", "plt_latn"],
+    },
+    "en": {
+        "name": "Anglais",
+        "flag": "🇬🇧",
+        "nllb_code": "eng_Latn",
+        "iso3": "eng",
+        "xtts_code": "en",
+        "gtts_code": "en",
+        "mms_model": "facebook/mms-tts-eng",
+        "aliases": ["en", "eng", "anglais", "english", "vo", "eng_latn"],
+    },
+    "es": {
+        "name": "Espagnol",
+        "flag": "🇪🇸",
+        "nllb_code": "spa_Latn",
+        "iso3": "spa",
+        "xtts_code": "es",
+        "gtts_code": "es",
+        "mms_model": "facebook/mms-tts-spa",
+        "aliases": ["es", "spa", "espagnol", "spanish", "espanol", "español", "spa_latn"],
+    },
+    "de": {
+        "name": "Allemand",
+        "flag": "🇩🇪",
+        "nllb_code": "deu_Latn",
+        "iso3": "deu",
+        "xtts_code": "de",
+        "gtts_code": "de",
+        "mms_model": "facebook/mms-tts-deu",
+        "aliases": ["de", "deu", "ger", "allemand", "german", "deutsch", "deu_latn"],
+    },
+    "it": {
+        "name": "Italien",
+        "flag": "🇮🇹",
+        "nllb_code": "ita_Latn",
+        "iso3": "ita",
+        "xtts_code": "it",
+        "gtts_code": "it",
+        "mms_model": None,
+        "aliases": ["it", "ita", "italien", "italian", "italiano", "ita_latn"],
+    },
+    "pt": {
+        "name": "Portugais",
+        "flag": "🇵🇹",
+        "nllb_code": "por_Latn",
+        "iso3": "por",
+        "xtts_code": "pt",
+        "gtts_code": "pt",
+        "mms_model": "facebook/mms-tts-por",
+        "aliases": ["pt", "por", "portugais", "portuguese", "portugues", "português", "por_latn"],
+    },
+    "nl": {
+        "name": "Néerlandais",
+        "flag": "🇳🇱",
+        "nllb_code": "nld_Latn",
+        "iso3": "nld",
+        "xtts_code": "nl",
+        "gtts_code": "nl",
+        "mms_model": "facebook/mms-tts-nld",
+        "aliases": ["nl", "nld", "dut", "neerlandais", "néerlandais", "dutch", "nld_latn"],
+    },
+    "ru": {
+        "name": "Russe",
+        "flag": "🇷🇺",
+        "nllb_code": "rus_Cyrl",
+        "iso3": "rus",
+        "xtts_code": "ru",
+        "gtts_code": "ru",
+        "mms_model": "facebook/mms-tts-rus",
+        "aliases": ["ru", "rus", "russe", "russian", "rus_cyrl"],
+    },
+    "ar": {
+        "name": "Arabe",
+        "flag": "🇸🇦",
+        "nllb_code": "arb_Arab",
+        "iso3": "ara",
+        "xtts_code": "ar",
+        "gtts_code": "ar",
+        "mms_model": "facebook/mms-tts-ara",
+        "aliases": ["ar", "ara", "arb", "arabe", "arabic", "arb_arab"],
+    },
+    "zh-cn": {
+        "name": "Chinois (simplifié)",
+        "flag": "🇨🇳",
+        "nllb_code": "zho_Hans",
+        "iso3": "zho",
+        "xtts_code": "zh-cn",
+        "gtts_code": "zh-CN",
+        "mms_model": None,
+        "aliases": ["zh", "zh-cn", "zh_cn", "zho", "chi", "chinois", "chinese", "mandarin", "zho_hans"],
+    },
+    "ja": {
+        "name": "Japonais",
+        "flag": "🇯🇵",
+        "nllb_code": "jpn_Jpan",
+        "iso3": "jpn",
+        "xtts_code": "ja",
+        "gtts_code": "ja",
+        "mms_model": None,
+        "aliases": ["ja", "jpn", "jp", "japonais", "japanese", "jpn_jpan"],
+    },
+    "ko": {
+        "name": "Coréen",
+        "flag": "🇰🇷",
+        "nllb_code": "kor_Hang",
+        "iso3": "kor",
+        "xtts_code": "ko",
+        "gtts_code": "ko",
+        "mms_model": "facebook/mms-tts-kor",
+        "aliases": ["ko", "kor", "kr", "coreen", "coréen", "korean", "kor_hang"],
+    },
+    "hi": {
+        "name": "Hindi",
+        "flag": "🇮🇳",
+        "nllb_code": "hin_Deva",
+        "iso3": "hin",
+        "xtts_code": "hi",
+        "gtts_code": "hi",
+        "mms_model": "facebook/mms-tts-hin",
+        "aliases": ["hi", "hin", "hindi", "hin_deva"],
+    },
+    "pl": {
+        "name": "Polonais",
+        "flag": "🇵🇱",
+        "nllb_code": "pol_Latn",
+        "iso3": "pol",
+        "xtts_code": "pl",
+        "gtts_code": "pl",
+        "mms_model": "facebook/mms-tts-pol",
+        "aliases": ["pl", "pol", "polonais", "polish", "pol_latn"],
+    },
+    "tr": {
+        "name": "Turc",
+        "flag": "🇹🇷",
+        "nllb_code": "tur_Latn",
+        "iso3": "tur",
+        "xtts_code": "tr",
+        "gtts_code": "tr",
+        "mms_model": "facebook/mms-tts-tur",
+        "aliases": ["tr", "tur", "turc", "turkish", "tur_latn"],
+    },
+    "cs": {
+        "name": "Tchèque",
+        "flag": "🇨🇿",
+        "nllb_code": "ces_Latn",
+        "iso3": "ces",
+        "xtts_code": "cs",
+        "gtts_code": "cs",
+        "mms_model": None,
+        "aliases": ["cs", "ces", "cze", "tcheque", "tchèque", "czech", "ces_latn"],
+    },
+    "hu": {
+        "name": "Hongrois",
+        "flag": "🇭🇺",
+        "nllb_code": "hun_Latn",
+        "iso3": "hun",
+        "xtts_code": "hu",
+        "gtts_code": "hu",
+        "mms_model": "facebook/mms-tts-hun",
+        "aliases": ["hu", "hun", "hongrois", "hungarian", "hun_latn"],
+    },
+    "sw": {
+        "name": "Swahili",
+        "flag": "🇰🇪",
+        "nllb_code": "swh_Latn",
+        "iso3": "swh",
+        "xtts_code": None,
+        "gtts_code": "sw",
+        "mms_model": "facebook/mms-tts-swh",
+        "aliases": ["sw", "swa", "swh", "swahili", "swh_latn"],
+    },
+    "vi": {
+        "name": "Vietnamien",
+        "flag": "🇻🇳",
+        "nllb_code": "vie_Latn",
+        "iso3": "vie",
+        "xtts_code": None,
+        "gtts_code": "vi",
+        "mms_model": "facebook/mms-tts-vie",
+        "aliases": ["vi", "vie", "vietnamien", "vietnamese", "vie_latn"],
+    },
+    "id": {
+        "name": "Indonésien",
+        "flag": "🇮🇩",
+        "nllb_code": "ind_Latn",
+        "iso3": "ind",
+        "xtts_code": None,
+        "gtts_code": "id",
+        "mms_model": "facebook/mms-tts-ind",
+        "aliases": ["id", "ind", "indonesien", "indonésien", "indonesian", "ind_latn"],
+    },
+    "ro": {
+        "name": "Roumain",
+        "flag": "🇷🇴",
+        "nllb_code": "ron_Latn",
+        "iso3": "ron",
+        "xtts_code": None,
+        "gtts_code": "ro",
+        "mms_model": "facebook/mms-tts-ron",
+        "aliases": ["ro", "ron", "rum", "roumain", "romanian", "ron_latn"],
+    },
+    "uk": {
+        "name": "Ukrainien",
+        "flag": "🇺🇦",
+        "nllb_code": "ukr_Cyrl",
+        "iso3": "ukr",
+        "xtts_code": None,
+        "gtts_code": "uk",
+        "mms_model": "facebook/mms-tts-ukr",
+        "aliases": ["uk", "ukr", "ukrainien", "ukrainian", "ukr_cyrl"],
+    },
+}
+
+# Table complémentaire pour les codes langue détectés par Whisper hors registre principal
+EXTRA_WHISPER_TO_NLLB = {
+    "af": "afr_Latn",
+    "am": "amh_Ethi",
+    "az": "azj_Latn",
+    "be": "bel_Cyrl",
+    "bg": "bul_Cyrl",
+    "bn": "ben_Beng",
+    "ca": "cat_Latn",
+    "da": "dan_Latn",
+    "el": "ell_Grek",
+    "et": "est_Latn",
+    "fa": "pes_Arab",
+    "fi": "fin_Latn",
+    "he": "heb_Hebr",
+    "hr": "hrv_Latn",
+    "hy": "hye_Armn",
+    "ka": "kat_Geor",
+    "km": "khm_Khmr",
+    "kn": "kan_Knda",
+    "la": "lat_Latn",
+    "lt": "lit_Latn",
+    "lv": "lvs_Latn",
+    "mk": "mkd_Cyrl",
+    "ml": "mal_Mlym",
+    "mr": "mar_Deva",
+    "ms": "zsm_Latn",
+    "my": "mya_Mymr",
+    "ne": "npi_Deva",
+    "no": "nob_Latn",
+    "pa": "pan_Guru",
+    "sk": "slk_Latn",
+    "sl": "slv_Latn",
+    "sq": "als_Latn",
+    "sr": "srp_Cyrl",
+    "sv": "swe_Latn",
+    "ta": "tam_Taml",
+    "te": "tel_Telu",
+    "th": "tha_Thai",
+    "tl": "tgl_Latn",
+    "ur": "urd_Arab",
+    "zh": "zho_Hans",
+}
+
+
+def resolve_language_code(lang_input: str | None, default: str = "fr") -> str:
+    """Normalise un nom ou code de langue utilisateur (ex: 'malagasy' -> 'mg', 'français' -> 'fr')."""
+    if not lang_input or not str(lang_input).strip():
+        return default
+
+    raw = str(lang_input).strip()
+    cleaned = raw.lower().replace("_", "-")
+    if cleaned == "auto":
+        return "auto"
+
+    if cleaned in SUPPORTED_LANGUAGES:
+        return cleaned
+
+    raw_lower = raw.lower()
+    for code, info in SUPPORTED_LANGUAGES.items():
+        if raw_lower in info["aliases"] or cleaned in info["aliases"] or raw_lower == info["name"].lower():
+            return code
+
+    # Autorise un code NLLB direct (ex: "fra_Latn", "plt_Latn") ou un code ISO inconnu
+    return raw if "_" in raw else cleaned
+
+
+def get_language_info(lang_code: str) -> dict:
+    """Retourne les métadonnées d'une langue cible (avec repli générique si code personnalisé)."""
+    code = resolve_language_code(lang_code)
+    if code in SUPPORTED_LANGUAGES:
+        return {"code": code, **SUPPORTED_LANGUAGES[code]}
+
+    nllb_code = code if "_" in code else EXTRA_WHISPER_TO_NLLB.get(code.lower(), f"{code}_Latn")
+    return {
+        "code": code,
+        "name": code.upper(),
+        "flag": "🌐",
+        "nllb_code": nllb_code,
+        "iso3": code[:3] if len(code) >= 3 else code,
+        "xtts_code": None,
+        "gtts_code": code,
+        "mms_model": MMS_TTS_MODELS.get(code),
+        "aliases": [code],
+    }
+
+
+def get_nllb_code(lang_code: str, fallback: str = "eng_Latn") -> str:
+    """Convertit un code Whisper ou canonique en code langue NLLB-200."""
+    if not lang_code:
+        return fallback
+    raw = str(lang_code).strip()
+    if "_" in raw and len(raw.split("_", 1)[1]) == 4:
+        return raw
+    canonical = resolve_language_code(raw, default="")
+    if canonical in SUPPORTED_LANGUAGES:
+        return SUPPORTED_LANGUAGES[canonical]["nllb_code"]
+    return EXTRA_WHISPER_TO_NLLB.get(raw.lower(), fallback)
+
+
+def get_mms_model_for_language(lang_code: str) -> str | None:
+    """Retourne le modèle HuggingFace facebook/mms-tts-* associé à une langue."""
+    code = resolve_language_code(lang_code)
+    if code in MMS_TTS_MODELS:
+        return MMS_TTS_MODELS[code]
+    info = get_language_info(code)
+    if info.get("mms_model"):
+        return info["mms_model"]
+    iso3 = info.get("iso3")
+    if iso3 and len(iso3) == 3:
+        return f"facebook/mms-tts-{iso3}"
+    return None
+
+
+def resolve_tts_engine_for_language(requested_engine: str | None, target_lang: str) -> str:
+    """
+    Détermine le moteur TTS effectif pour la langue cible.
+    Règle explicite : pour le malgache ('mg'), on utilise toujours facebook/mms-tts-mlg ('mms').
+    """
+    code = resolve_language_code(target_lang)
+    req = (requested_engine or TTS_ENGINE or "auto").strip().lower()
+
+    if code == "mg":
+        return "mms"
+
+    info = get_language_info(code)
+    if req == "auto":
+        if info.get("xtts_code"):
+            return "xtts"
+        if info.get("mms_model"):
+            return "mms"
+        return "gtts"
+
+    if req == "xtts" and not info.get("xtts_code"):
+        if info.get("mms_model"):
+            return "mms"
+        return "gtts"
+
+    return req
+
+
+def format_supported_languages_table() -> str:
+    """Retourne une liste formatée des langues supportées pour l'affichage CLI/menu."""
+    lines = []
+    for code, info in SUPPORTED_LANGUAGES.items():
+        if code == "mg":
+            tts_label = "facebook/mms-tts-mlg"
+        elif info.get("xtts_code"):
+            tts_label = "XTTS v2 (clonage vocal)"
+        elif info.get("mms_model"):
+            tts_label = info["mms_model"]
+        else:
+            tts_label = "gTTS"
+        lines.append(f"  - {code:<6} : {info['flag']} {info['name']:<22} [TTS: {tts_label}]")
+    return "\n".join(lines)
 
 # ---------------------------------------------------------------------------
 # Étape 5 : Fusion Vidéo + Audio (FFmpeg)
