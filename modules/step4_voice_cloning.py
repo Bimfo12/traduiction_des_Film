@@ -9,6 +9,7 @@ Prend en charge :
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -59,16 +60,19 @@ class VoiceManager:
         self.device = torch.device("cuda" if self.use_gpu else "cpu")
         self.cloneur = None
         self.xtts = None
+        self.vc_model = None
         self._mms_models: Dict[str, tuple] = {}
 
         if self.target_lang == "mg" and requested_engine in ("xtts", "gtts"):
-            print("🇲🇬 Langue cible Malgache détectée : utilisation de facebook/mms-tts-mlg pour le Text-to-Speech.")
+            print("🇲🇬 Langue cible Malgache détectée : utilisation de facebook/mms-tts-mlg + clonage vocal de l'acteur.")
 
         if self.engine == "mms":
             mms_model_id = config.get_mms_model_for_language(self.target_lang)
             if not mms_model_id:
                 raise RuntimeError(f"Aucun modèle MMS-TTS trouvé pour la langue '{self.target_lang}'.")
             self._load_mms_model(mms_model_id)
+            if getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True):
+                self._load_vc_model()
         elif self.engine == "xtts":
             print("Chargement du moteur de clonage vocal XTTS v2...")
             try:
@@ -99,6 +103,47 @@ class VoiceManager:
                     ) from e2
         else:
             print("✓ Moteur de synthèse vocale : Google Text-to-Speech (gTTS)")
+
+    def _load_vc_model(self) -> None:
+        """Charge le modèle de conversion vocale Coqui FreeVC24 pour cloner la voix de l'acteur sur MMS-TTS."""
+        if self.vc_model is not None:
+            return
+
+        vc_model_name = getattr(
+            config,
+            "VOICE_CONVERSION_MODEL_NAME",
+            "voice_conversion_models/multilingual/vctk/freevc24",
+        )
+        print(f"Chargement du modèle de conversion vocale ({vc_model_name}) pour conserver la voix des acteurs...")
+        try:
+            patch_xtts_transformers_compat()
+            from TTS.api import TTS
+            patch_xtts_transformers_compat()
+            self.vc_model = TTS(
+                model_name=vc_model_name,
+                progress_bar=False,
+                gpu=self.use_gpu,
+            )
+            print(f"✓ Conversion vocale prête ({vc_model_name}).")
+        except Exception as exc:
+            self.vc_model = None
+            print(
+                f"⚠️ Conversion vocale indisponible ({exc}). "
+                "Repli sur la voix synthétique MMS sans clonage."
+            )
+
+    def _resolve_reference_wav(
+        self,
+        speaker: str,
+        reference_wav: str | Path | None = None,
+    ) -> str | None:
+        """Résout le chemin vers la voix de référence d'un acteur (priorité à la référence consolidée)."""
+        ref_source = self.voices.get(speaker)
+        if not ref_source and reference_wav:
+            ref_source = reference_wav
+        if ref_source and os.path.isfile(str(ref_source)):
+            return str(Path(ref_source).resolve())
+        return None
 
     def _load_mms_model(self, model_id: str) -> tuple:
         """Charge et met en cache un modèle Meta MMS-TTS (ex: facebook/mms-tts-mlg)."""
@@ -138,8 +183,17 @@ class VoiceManager:
             cleaned = cleaned.replace(src_ch, dst_ch)
         return re.sub(r"\s+", " ", cleaned).strip()
 
-    def _speak_mms(self, text: str, output_path: Path, language: str) -> Path:
-        """Synthétise la parole avec Meta MMS-TTS (ex: facebook/mms-tts-mlg)."""
+    def _speak_mms(
+        self,
+        text: str,
+        output_path: Path,
+        language: str,
+        reference_wav: str | Path | None = None,
+    ) -> Path:
+        """
+        Synthétise la parole avec Meta MMS-TTS (ex: facebook/mms-tts-mlg),
+        puis applique la conversion vocale (FreeVC24) vers la voix de référence de l'acteur si disponible.
+        """
         model_id = config.get_mms_model_for_language(language)
         if not model_id:
             raise RuntimeError(f"Aucun modèle MMS-TTS configuré pour la langue '{language}'.")
@@ -163,6 +217,37 @@ class VoiceManager:
 
         audio_np = np.clip(audio_np, -1.0, 1.0)
         sampling_rate = int(getattr(model.config, "sampling_rate", 16000))
+
+        # Si un modèle de conversion vocale et une référence d'acteur sont disponibles,
+        # on génère d'abord l'audio MMS temporaire puis on transfère le timbre de l'acteur.
+        has_ref = bool(reference_wav and os.path.isfile(str(reference_wav)))
+        if self.vc_model is not None and has_ref:
+            mms_raw_path = output_path.with_name(output_path.stem + "_mms_raw.wav")
+            try:
+                # Ajoute une petite marge si l'extrait MMS est très court (< 0.5 s) pour stabiliser FreeVC24
+                min_samples = int(0.5 * sampling_rate)
+                if audio_np.shape[0] < min_samples:
+                    pad_each = (min_samples - audio_np.shape[0]) // 2 + int(0.05 * sampling_rate)
+                    audio_for_vc = np.pad(audio_np, (pad_each, pad_each), mode="constant")
+                else:
+                    audio_for_vc = audio_np
+
+                sf.write(str(mms_raw_path), audio_for_vc, sampling_rate, subtype="PCM_16")
+                self.vc_model.voice_conversion_to_file(
+                    source_wav=str(mms_raw_path),
+                    target_wav=str(reference_wav),
+                    file_path=str(output_path),
+                )
+                if output_path.is_file() and output_path.stat().st_size > 1000:
+                    return output_path
+                raise RuntimeError("Fichier de sortie FreeVC24 vide ou trop petit.")
+            except Exception as exc:
+                print(f"  ⚠️ Conversion vocale FreeVC24 en échec ({exc}), conservation de la voix MMS brute.")
+                sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
+                return output_path
+            finally:
+                mms_raw_path.unlink(missing_ok=True)
+
         sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
         return output_path
 
@@ -194,26 +279,25 @@ class VoiceManager:
         lang_info = config.get_language_info(lang_code)
         effective_engine = config.resolve_tts_engine_for_language(self.engine, lang_code)
 
-        # Méthode 1 : Meta MMS-TTS (ex: facebook/mms-tts-mlg pour le Malgache)
+        # Méthode 1 : Meta MMS-TTS (ex: facebook/mms-tts-mlg pour le Malgache) + conversion vocale acteur
         if effective_engine == "mms":
-            return self._speak_mms(text=text, output_path=output_path, language=lang_code)
+            ref_source = self._resolve_reference_wav(speaker, reference_wav)
+            return self._speak_mms(
+                text=text,
+                output_path=output_path,
+                language=lang_code,
+                reference_wav=ref_source,
+            )
 
         # Méthode 2 : Clonage vocal de l'acteur via XTTS v2
         if effective_engine == "xtts":
             xtts_lang = lang_info.get("xtts_code") or config.XTTS_LANGUAGE
-            # Priorité absolue : référence consolidée de l'acteur
-            ref_source = self.voices.get(speaker)
+            ref_source = self._resolve_reference_wav(speaker, reference_wav)
 
-            # Fallback uniquement si la référence consolidée est absente
-            if not ref_source and reference_wav:
-                ref_source = reference_wav
-
-            if not ref_source or not os.path.isfile(str(ref_source)):
+            if not ref_source:
                 raise RuntimeError(
                     f"Aucune référence vocale valide trouvée pour l'acteur {speaker}."
                 )
-
-            ref_source = str(Path(ref_source).resolve())
 
             # Si le cloneur personnalisé est disponible
             if self.cloneur is not None:
@@ -526,8 +610,9 @@ def generer_doublage(
     print("=" * 60)
     print(f"🎙️ ÉTAPE 4 : SYNTHÈSE VOCALE & ASSEMBLAGE ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
+    vc_suffix = " + FreeVC24 (clonage vocal)" if (effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)) else ""
     print(f"Langue cible : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
-    print(f"Moteur TTS   : {effective_engine.upper()}" + (f" ({config.get_mms_model_for_language(resolved_target)})" if effective_engine == "mms" else ""))
+    print(f"Moteur TTS   : {effective_engine.upper()}" + (f" ({config.get_mms_model_for_language(resolved_target)}{vc_suffix})" if effective_engine == "mms" else ""))
     print(f"Nombre de répliques à doubler : {len(dialogues)}")
     print(f"Acteurs référencés : {len(speaker_references)}")
 
@@ -865,9 +950,10 @@ def generer_doublage_par_segments(
     print(f"🎙️ ÉTAPE 4 : DOUBLAGE SEGMENT PAR SEGMENT ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
     print(f"Langue cible      : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
+    vc_suffix = " + FreeVC24 (clonage vocal)" if (effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)) else ""
     print(
         f"Moteur TTS        : {effective_engine.upper()}"
-        + (f" ({config.get_mms_model_for_language(resolved_target)})" if effective_engine == "mms" else "")
+        + (f" ({config.get_mms_model_for_language(resolved_target)}{vc_suffix})" if effective_engine == "mms" else "")
         + " (vitesse 1.0x sans altération)"
     )
     print(f"Segments timeline : {len(entries)}")

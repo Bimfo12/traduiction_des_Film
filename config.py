@@ -70,6 +70,10 @@ TRANSLATION_ENGINE = "auto"
 MULTILINGUAL_TRANSLATION_MODEL = "facebook/nllb-200-distilled-600M"
 TRANSLATION_MODEL = "Helsinki-NLP/opus-mt-en-fr"
 
+# Pour la traduction vers le malgache depuis une autre langue que le français :
+# traduit d'abord en français (langue pivot), puis du français vers le malgache.
+MALAGASY_PIVOT_FRENCH = True
+
 # Contrôle de longueur de la traduction (pour garder une longueur proche du texte original)
 TRANSLATION_MATCH_LENGTH = True
 TRANSLATION_LENGTH_TOLERANCE = 0.15  # Tolérance cible (±15 % par rapport au texte original)
@@ -87,6 +91,10 @@ XTTS_LANGUAGE = "fr"
 MMS_TTS_MODELS = {
     "mg": "facebook/mms-tts-mlg",
 }
+# Conversion vocale (Option 1) : transfère la voix de référence de l'acteur sur
+# l'audio généré par MMS-TTS (ex: Malgache avec facebook/mms-tts-mlg + FreeVC24).
+MMS_ENABLE_VOICE_CONVERSION = True
+VOICE_CONVERSION_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
 TTS_SAMPLE_RATE = 24000
 TTS_MIN_SPEED = 0.95
 TTS_MAX_SPEED = 1.12
@@ -474,7 +482,11 @@ def format_supported_languages_table() -> str:
     lines = []
     for code, info in SUPPORTED_LANGUAGES.items():
         if code == "mg":
-            tts_label = "facebook/mms-tts-mlg"
+            tts_label = (
+                "facebook/mms-tts-mlg + FreeVC24 (clonage vocal)"
+                if MMS_ENABLE_VOICE_CONVERSION
+                else "facebook/mms-tts-mlg"
+            )
         elif info.get("xtts_code"):
             tts_label = "XTTS v2 (clonage vocal)"
         elif info.get("mms_model"):

@@ -670,12 +670,13 @@ class TranscripteurTraducteur:
         self.nllb_tokenizer = None
 
         if not self.manual_mode:
+            pivot_mg = self.target_lang == "mg" and getattr(config, "MALAGASY_PIVOT_FRENCH", True)
             use_marian = (
                 self.translation_engine == "marian"
                 or (
                     self.translation_engine == "auto"
-                    and self.target_lang == "fr"
                     and self.source_lang in ("auto", "en")
+                    and (self.target_lang == "fr" or pivot_mg)
                 )
             )
             if use_marian:
@@ -689,7 +690,8 @@ class TranscripteurTraducteur:
                 except Exception as e:
                     print(f"⚠️ MarianMT non disponible ({e}), bascule vers NLLB-200 multilingue.")
                     self._charger_nllb()
-            else:
+
+            if self.translator is None or self.target_lang != "fr":
                 self._charger_nllb()
 
     def _charger_nllb(self) -> bool:
@@ -760,17 +762,11 @@ class TranscripteurTraducteur:
         tok_id = self.nllb_tokenizer.convert_tokens_to_ids(tgt_nllb)
         return int(tok_id) if tok_id is not None else None
 
-    def traduire_texte(self, text: str, detected_source_lang: Optional[str] = None) -> str:
-        """
-        Traduit automatiquement le texte vers `self.target_lang` en privilégiant
-        une longueur proche du texte original.
-        """
+    def _traduire_paire(self, text: str, src_canonical: str, tgt_canonical: str) -> str:
+        """Traduit directement d'une langue canonique `src_canonical` vers `tgt_canonical`."""
         if not text or not text.strip():
             return ""
-
-        effective_src = detected_source_lang if self.source_lang == "auto" else self.source_lang
-        src_canonical = config.resolve_language_code(effective_src, default=effective_src or "en") if effective_src else "en"
-        if src_canonical == self.target_lang:
+        if src_canonical == tgt_canonical:
             return text.strip()
 
         match_len = getattr(config, "TRANSLATION_MATCH_LENGTH", True)
@@ -782,7 +778,7 @@ class TranscripteurTraducteur:
         if (
             self.translator is not None
             and self.tokenizer is not None
-            and self.target_lang == "fr"
+            and tgt_canonical == "fr"
             and (src_canonical == "en" or self.translation_engine == "marian")
         ):
             return traduire_texte_longueur_proche(
@@ -796,10 +792,10 @@ class TranscripteurTraducteur:
                 quality_weight=quality_weight,
             )
 
-        # Cas 2 : NLLB-200 multilingue (toutes les autres langues dont Malgache plt_Latn)
+        # Cas 2 : NLLB-200 multilingue (toutes les autres paires dont FR -> MG et Malgache plt_Latn)
         if self._charger_nllb() and self.nllb_model is not None and self.nllb_tokenizer is not None:
             src_nllb = config.get_nllb_code(src_canonical, fallback="eng_Latn")
-            tgt_nllb = config.get_nllb_code(self.target_lang)
+            tgt_nllb = config.get_nllb_code(tgt_canonical)
             self.nllb_tokenizer.src_lang = src_nllb
             forced_bos_id = self._get_nllb_forced_bos_id(tgt_nllb)
             return traduire_texte_longueur_proche(
@@ -815,6 +811,48 @@ class TranscripteurTraducteur:
             )
 
         return ""
+
+    def traduire_avec_pivot(
+        self,
+        text: str,
+        detected_source_lang: Optional[str] = None,
+    ) -> Tuple[str, Optional[str]]:
+        """
+        Traduit le texte vers `self.target_lang`.
+        Si `self.target_lang == 'mg'` et que la source n'est pas le français,
+        passe d'abord par le français (source -> fr -> mg) pour améliorer la fidélité.
+
+        Retourne : (texte_final, texte_francais_pivot_ou_None)
+        """
+        if not text or not text.strip():
+            return "", None
+
+        effective_src = detected_source_lang if self.source_lang == "auto" else self.source_lang
+        src_canonical = config.resolve_language_code(effective_src, default=effective_src or "en") if effective_src else "en"
+        if src_canonical == self.target_lang:
+            return text.strip(), None
+
+        use_fr_pivot = (
+            self.target_lang == "mg"
+            and getattr(config, "MALAGASY_PIVOT_FRENCH", True)
+            and src_canonical not in ("fr", "mg")
+        )
+        if use_fr_pivot:
+            french_pivot = self._traduire_paire(text, src_canonical, "fr")
+            if not french_pivot:
+                return self._traduire_paire(text, src_canonical, "mg"), None
+            malagasy_text = self._traduire_paire(french_pivot, "fr", "mg")
+            return (malagasy_text or french_pivot), french_pivot
+
+        return self._traduire_paire(text, src_canonical, self.target_lang), None
+
+    def traduire_texte(self, text: str, detected_source_lang: Optional[str] = None) -> str:
+        """
+        Traduit automatiquement le texte vers `self.target_lang` en privilégiant
+        une longueur proche du texte original (avec pivot français pour le malgache).
+        """
+        translated, _ = self.traduire_avec_pivot(text, detected_source_lang=detected_source_lang)
+        return translated
 
 
 def transcrire_et_traduire(
@@ -911,6 +949,7 @@ def transcrire_et_traduire(
         print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
         # 2. Traduction automatique vers `target_lang` OU mode manuel
+        french_pivot_text: Optional[str] = None
         if manual_mode:
             target_text = existing_manual_texts.get(idx, "")
             if target_text:
@@ -923,7 +962,13 @@ def transcrire_et_traduire(
                 target_text = original_text
                 print(f"  {lang_info['flag']} [{lang_tag} déjà dans la langue cible] : \"{target_text}\"")
             else:
-                target_text = trans_engine.traduire_texte(original_text, detected_source_lang=lang_detected) or original_text
+                translated, french_pivot_text = trans_engine.traduire_avec_pivot(
+                    original_text,
+                    detected_source_lang=lang_detected,
+                )
+                target_text = translated or original_text
+                if french_pivot_text:
+                    print(f"  🇫🇷 [FR pivot] : \"{french_pivot_text}\"")
                 orig_len = _longueur_texte_effective(original_text)
                 target_len = _longueur_texte_effective(target_text)
                 ratio = (target_len / orig_len) if orig_len > 0 else 1.0
@@ -951,6 +996,8 @@ def transcrire_et_traduire(
             "target_text": target_text,
             "french_text": target_text,  # Rétrocompatibilité
         }
+        if french_pivot_text:
+            entry["french_pivot_text"] = french_pivot_text
         if target_lang == "mg":
             entry["malgache_text"] = target_text
         dialogues.append(entry)
