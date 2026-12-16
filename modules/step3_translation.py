@@ -725,13 +725,27 @@ class TranscripteurTraducteur:
                 str(audio_path),
                 language=lang_param,
                 beam_size=config.WHISPER_BEAM_SIZE,
-                # Les fichiers sont déjà des répliques découpées par la diarisation.
-                # Le VAD de Whisper sur un clip court peut supprimer le début ou la fin
-                # d'une phrase; laisser Whisper transcrire le clip complet préserve le contexte.
-                vad_filter=False,
-                condition_on_previous_text=True,
+                vad_filter=True,
+                vad_parameters={
+                    "threshold": float(getattr(config, "WHISPER_VAD_THRESHOLD", 0.5)),
+                    "min_speech_duration_ms": 100,
+                    "speech_pad_ms": 300,
+                },
+                no_speech_threshold=float(getattr(config, "WHISPER_NO_SPEECH_THRESHOLD", 0.5)),
+                # Each file is an independent short clip; context from a previous
+                # decoding window can encourage repeated or invented phrases.
+                condition_on_previous_text=False,
             )
-            texts = [segment.text.strip() for segment in segments if segment.text.strip()]
+            texts = [
+                segment.text.strip()
+                for segment in segments
+                if segment.text.strip()
+                and (
+                    segment.no_speech_prob is None
+                    or segment.no_speech_prob
+                    < float(getattr(config, "WHISPER_NO_SPEECH_THRESHOLD", 0.5))
+                )
+            ]
             return texts, info
 
         try:

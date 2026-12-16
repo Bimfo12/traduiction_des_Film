@@ -61,6 +61,9 @@ DIALOGUES_MALGACHE_TXT = "dialogues_malgache.txt"
 WHISPER_MODEL = "small"
 WHISPER_COMPUTE_TYPE = "float16" if USE_CUDA else "int8"
 WHISPER_BEAM_SIZE = 5
+# Reject weak speech detections so silence and background beds do not become dialogue.
+WHISPER_NO_SPEECH_THRESHOLD = 0.5
+WHISPER_VAD_THRESHOLD = 0.5
 
 # Moteur de traduction automatique :
 # - "auto"   : MarianMT pour EN->FR (rapide) et NLLB-200 multilingue pour toutes les autres paires (y compris Malgache)
