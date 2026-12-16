@@ -55,9 +55,11 @@ class SeedVCWorker:
             and Path(resolved_python).resolve() == Path(sys.executable).resolve()
         )
         if is_colab and self.repo_dir == default_repo_dir and (needs_repo or needs_env):
-            from seed_vc_setup import ensure_seed_vc_environment
+            import importlib
+            import seed_vc_setup
 
-            settings = ensure_seed_vc_environment(config.BASE_DIR)
+            importlib.reload(seed_vc_setup)
+            settings = seed_vc_setup.ensure_seed_vc_environment(config.BASE_DIR)
             self.repo_dir = Path(settings["SEED_VC_REPO_DIR"]).expanduser().resolve()
             configured_python = settings["SEED_VC_PYTHON"]
 

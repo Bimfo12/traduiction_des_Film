@@ -80,12 +80,10 @@ def ensure_seed_vc_environment(project_dir: str | Path) -> dict[str, str]:
 
         _run([uv_path, "python", "install", SEED_VC_PYTHON_VERSION])
         _run([uv_path, "venv", "--python", SEED_VC_PYTHON_VERSION, str(env_dir)])
-        torch_cmd = [
-            uv_path, "pip", "install", "--python", str(python_path),
-            "torch==2.4.0", "torchvision==0.19.0", "torchaudio==2.4.0",
-        ]
+        torch_cmd = [uv_path, "pip", "install", "--python", str(python_path)]
         if require_cuda:
-            torch_cmd[4:4] = ["--index-url", "https://download.pytorch.org/whl/cu121"]
+            torch_cmd.extend(["--index-url", "https://download.pytorch.org/whl/cu121"])
+        torch_cmd.extend(["torch==2.4.0", "torchvision==0.19.0", "torchaudio==2.4.0"])
         _run(torch_cmd)
         _run([
             uv_path, "pip", "install", "--python", str(python_path),
