@@ -13,7 +13,9 @@ Seed-VC transfère le timbre de l'acteur. Le dépôt Seed-VC est chargé comme
 processus persistant afin que ses modèles restent en mémoire entre les
 répliques.
 
-1. Clone le dépôt officiel dans `external/seed-vc` :
+Dans Colab, la cellule de lancement du notebook clone Seed-VC et prépare
+automatiquement un environnement Python 3.10 séparé au premier lancement. En
+local, prépare-le manuellement :
 
    ```bash
    mkdir -p external
