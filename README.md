@@ -6,6 +6,41 @@ Ce projet permet de traduire un film entier de l'anglais vers le français avec 
 - **Synthèse vocale claire et audible** avec Google TTS (`gTTS`) ou clonage vocal (`XTTS v2`).
 - **Traduction en lot de n'importe quel dossier de voix** en VF.
 
+## Clonage vocal malgache avec Seed-VC
+
+Pour la cible malgache, `facebook/mms-tts-mlg` génère d'abord la parole, puis
+Seed-VC transfère le timbre de l'acteur. Le dépôt Seed-VC est chargé comme
+processus persistant afin que ses modèles restent en mémoire entre les
+répliques.
+
+1. Clone le dépôt officiel dans `external/seed-vc` :
+
+   ```bash
+   mkdir -p external
+   git clone https://github.com/Plachtaa/seed-vc external/seed-vc
+   ```
+
+2. Installe Seed-VC dans un environnement Python séparé, en suivant son
+   README officiel. Ne lance pas ses exigences dans l'environnement principal
+   du projet : Seed-VC épingle des versions de Torch et Transformers différentes.
+
+3. Avant d'importer `config.py` ou `pipeline.py`, indique les chemins de cet
+   environnement :
+
+   ```bash
+   export SEED_VC_REPO_DIR="/chemin/vers/traduiction_des_Film/external/seed-vc"
+   export SEED_VC_PYTHON="/chemin/vers/seed-vc-env/bin/python"
+   ```
+
+   Le pipeline convertit chaque réplique MMS avec l'inférence officielle de
+   Seed-VC, qui rééchantillonne les entrées pour son modèle à 22,05 kHz. Le
+   moteur se règle avec `MMS_VOICE_CONVERSION_ENGINE`; `freevc` permet de
+   revenir à l'ancien convertisseur.
+
+Seed-VC est distribué sous licence GPL-3.0 et son dépôt officiel est archivé ;
+vérifie les obligations de licence avant de distribuer une version modifiée du
+projet.
+
 ---
 
 ## 🏗️ Architecture du Projet

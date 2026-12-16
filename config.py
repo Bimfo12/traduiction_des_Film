@@ -3,6 +3,8 @@ Configuration centrale pour la chaîne de traduction et doublage de film.
 """
 
 from pathlib import Path
+import os
+import sys
 import torch
 
 # Chemins de base du projet
@@ -94,9 +96,18 @@ XTTS_LANGUAGE = "fr"
 MMS_TTS_MODELS = {
     "mg": "facebook/mms-tts-mlg",
 }
-# Conversion vocale (Option 1) : transfère la voix de référence de l'acteur sur
-# l'audio généré par MMS-TTS (ex: Malgache avec facebook/mms-tts-mlg + FreeVC24).
+# Conversion vocale : transfère la voix de référence de l'acteur sur l'audio MMS.
 MMS_ENABLE_VOICE_CONVERSION = True
+# Seed-VC runs in an isolated Python environment so its dependencies cannot
+# replace the Torch/Transformers versions used by MMS and the rest of this app.
+MMS_VOICE_CONVERSION_ENGINE = "seed_vc"
+SEED_VC_REPO_DIR = Path(
+    os.environ.get("SEED_VC_REPO_DIR", BASE_DIR / "external" / "seed-vc")
+).expanduser().resolve()
+SEED_VC_PYTHON = os.environ.get("SEED_VC_PYTHON", sys.executable)
+SEED_VC_DIFFUSION_STEPS = 30
+SEED_VC_INFERENCE_CFG_RATE = 0.7
+SEED_VC_FP16 = USE_CUDA
 VOICE_CONVERSION_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
 TTS_SAMPLE_RATE = 24000
 TTS_MIN_SPEED = 0.95
@@ -480,13 +491,19 @@ def resolve_tts_engine_for_language(requested_engine: str | None, target_lang: s
     return req
 
 
+def get_voice_conversion_label() -> str:
+    """Returns the configured voice converter label for logs and language menus."""
+    engine = str(globals().get("MMS_VOICE_CONVERSION_ENGINE", "freevc")).lower()
+    return {"seed_vc": "Seed-VC", "freevc": "FreeVC24"}.get(engine, engine.upper())
+
+
 def format_supported_languages_table() -> str:
     """Retourne une liste formatée des langues supportées pour l'affichage CLI/menu."""
     lines = []
     for code, info in SUPPORTED_LANGUAGES.items():
         if code == "mg":
             tts_label = (
-                "facebook/mms-tts-mlg + FreeVC24 (clonage vocal)"
+                f"facebook/mms-tts-mlg + {get_voice_conversion_label()} (clonage vocal)"
                 if MMS_ENABLE_VOICE_CONVERSION
                 else "facebook/mms-tts-mlg"
             )
