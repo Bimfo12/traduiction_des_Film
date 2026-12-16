@@ -81,9 +81,16 @@ def main() -> None:
                 )
                 converted = output_dir / output_name
                 if not converted.is_file() or converted.stat().st_size <= 1000:
-                    raise RuntimeError(
-                        f"Seed-VC n'a pas produit le fichier attendu : {converted.name}"
-                    )
+                    candidates = [
+                        p for p in sorted(output_dir.glob("*.wav"))
+                        if p.stat().st_size > 1000
+                    ]
+                    if len(candidates) == 1:
+                        converted = candidates[0]
+                    else:
+                        raise RuntimeError(
+                            f"Seed-VC n'a pas produit le fichier attendu : {converted.name}"
+                        )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(converted, destination)
 

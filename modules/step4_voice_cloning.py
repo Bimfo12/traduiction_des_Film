@@ -38,14 +38,35 @@ class SeedVCWorker:
     """Keeps Seed-VC loaded in its own interpreter and converts many dialogue clips."""
 
     def __init__(self) -> None:
-        self.repo_dir = Path(config.SEED_VC_REPO_DIR).expanduser().resolve()
+        default_repo_dir = (Path(config.BASE_DIR) / "external" / "seed-vc").resolve()
+        self.repo_dir = Path(
+            os.environ.get("SEED_VC_REPO_DIR") or config.SEED_VC_REPO_DIR
+        ).expanduser().resolve()
+        configured_python = str(
+            os.environ.get("SEED_VC_PYTHON") or config.SEED_VC_PYTHON
+        )
+        resolved_python = shutil.which(configured_python) or configured_python
+
+        # Auto-provision Seed-VC on Colab if the notebook cell or CLI didn't run setup yet.
+        is_colab = Path("/content").is_dir() or str(config.BASE_DIR).startswith("/content")
+        needs_repo = not (self.repo_dir / "inference.py").is_file()
+        needs_env = (
+            not os.environ.get("SEED_VC_PYTHON")
+            and Path(resolved_python).resolve() == Path(sys.executable).resolve()
+        )
+        if is_colab and self.repo_dir == default_repo_dir and (needs_repo or needs_env):
+            from seed_vc_setup import ensure_seed_vc_environment
+
+            settings = ensure_seed_vc_environment(config.BASE_DIR)
+            self.repo_dir = Path(settings["SEED_VC_REPO_DIR"]).expanduser().resolve()
+            configured_python = settings["SEED_VC_PYTHON"]
+
         if not (self.repo_dir / "inference.py").is_file():
             raise FileNotFoundError(
                 "Seed-VC introuvable. Clone son dépôt dans "
                 f"{self.repo_dir} ou configure SEED_VC_REPO_DIR."
             )
 
-        configured_python = str(config.SEED_VC_PYTHON)
         self.python = shutil.which(configured_python) or configured_python
         if not Path(self.python).is_file():
             raise FileNotFoundError(

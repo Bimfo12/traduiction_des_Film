@@ -47,6 +47,7 @@ pretrained_models/
 
 # External Seed-VC checkout and cached weights
 external/seed-vc/
+.seed-vc-env/
 
 # ==============================
 # Secrets & Configuration sensible
