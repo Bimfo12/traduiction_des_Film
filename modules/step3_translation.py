@@ -22,13 +22,12 @@ import site
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Permet l'import direct de config quel que soit le dossier d'exécution
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
-from faster_whisper import WhisperModel
 
 # Patch de compatibilité PyAV >= 19 (metadata_errors supprimé de av.open)
 try:
@@ -549,6 +548,9 @@ def synchroniser_dialogues_depuis_txt(
             "target_text": tgt_text,
             "french_text": tgt_text,  # Rétrocompatibilité avec les étapes suivantes
         }
+        for extra_key in ("transcription_method", "video_segment_path", "music_segment_path", "text_file", "ocr_text_file"):
+            if base.get(extra_key):
+                entry[extra_key] = base[extra_key]
         if entry["target_language"] == "mg":
             entry["malgache_text"] = tgt_text
         updated_dialogues.append(entry)
@@ -619,8 +621,8 @@ def _preparer_cuda12_pour_whisper() -> bool:
 
 class TranscripteurTraducteur:
     """
-    Gère la transcription audio (Faster-Whisper) et la traduction multilingue
-    (NLLB-200 multilingue, MarianMT pour EN->FR, ou manuelle).
+    Gère la transcription (audio classique via Faster-Whisper OU vidéo via OCR sous-titres)
+    et la traduction multilingue (NLLB-200 multilingue, MarianMT pour EN->FR, ou manuelle).
     """
 
     def __init__(
@@ -634,6 +636,9 @@ class TranscripteurTraducteur:
         translation_engine: str = getattr(config, "TRANSLATION_ENGINE", "auto"),
         multilingual_model_name: str = getattr(config, "MULTILINGUAL_TRANSLATION_MODEL", "facebook/nllb-200-distilled-600M"),
         manual_mode: Optional[bool] = None,
+        transcription_method: str = getattr(config, "TRANSCRIPTION_METHOD", "whisper"),
+        ocr_languages: Optional[Sequence[str] | str] = None,
+        ocr_engine: Optional[str] = None,
     ):
         self.whisper_model_size = whisper_model_size
         self.device = device
@@ -647,22 +652,39 @@ class TranscripteurTraducteur:
         self.translation_engine = (translation_engine or "auto").strip().lower()
         self.multilingual_model_name = multilingual_model_name
         self.manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
+        self.transcription_method = config.resolve_transcription_method(transcription_method)
 
-        whisper_device = device
-        whisper_compute = compute_type
-        if whisper_device == "cuda" and not _preparer_cuda12_pour_whisper():
-            print("⚠️ libcublas.so.12 indisponible pour Faster-Whisper, bascule Whisper sur CPU (int8).")
-            whisper_device = "cpu"
-            whisper_compute = "int8"
+        self.whisper = None
+        self.whisper_device = device
+        self.ocr_reader = None
 
-        self.whisper_device = whisper_device
-        print(f"Chargement du modèle de transcription Faster-Whisper ({whisper_device})...")
-        self.whisper = WhisperModel(
-            whisper_model_size,
-            device=whisper_device,
-            compute_type=whisper_compute
-        )
-        print("✓ Faster-Whisper chargé avec succès.")
+        if self.transcription_method == "ocr":
+            from modules.ocr_subtitles import SubtitleOCRReader
+
+            self.ocr_reader = SubtitleOCRReader(
+                languages=ocr_languages,
+                source_lang=self.source_lang,
+                device=device,
+                engine=ocr_engine or getattr(config, "OCR_ENGINE", "auto"),
+            )
+        else:
+            from faster_whisper import WhisperModel
+
+            whisper_device = device
+            whisper_compute = compute_type
+            if whisper_device == "cuda" and not _preparer_cuda12_pour_whisper():
+                print("⚠️ libcublas.so.12 indisponible pour Faster-Whisper, bascule Whisper sur CPU (int8).")
+                whisper_device = "cpu"
+                whisper_compute = "int8"
+
+            self.whisper_device = whisper_device
+            print(f"Chargement du modèle de transcription Faster-Whisper ({whisper_device})...")
+            self.whisper = WhisperModel(
+                whisper_model_size,
+                device=whisper_device,
+                compute_type=whisper_compute
+            )
+            print("✓ Faster-Whisper chargé avec succès.")
 
         self.translator = None
         self.tokenizer = None
@@ -753,6 +775,7 @@ class TranscripteurTraducteur:
         except RuntimeError as exc:
             err_msg = str(exc).lower()
             if self.whisper_device == "cuda" and ("libcublas" in err_msg or "cudnn" in err_msg):
+                from faster_whisper import WhisperModel
                 print("⚠️ Erreur CUDA 12 Faster-Whisper, bascule automatique de Whisper sur CPU (int8)...")
                 self.whisper_device = "cpu"
                 self.whisper = WhisperModel(
@@ -878,9 +901,14 @@ def transcrire_et_traduire(
     target_lang: str = config.TARGET_LANGUAGE,
     translation_engine: str = getattr(config, "TRANSLATION_ENGINE", "auto"),
     manual_mode: Optional[bool] = None,
+    transcription_method: str = getattr(config, "TRANSCRIPTION_METHOD", "whisper"),
+    video_path: Optional[str | Path] = None,
+    ocr_languages: Optional[Sequence[str] | str] = None,
+    ocr_engine: Optional[str] = None,
 ) -> List[Dict]:
     """
-    Parcourt chaque segment audio, transcrit les paroles originales,
+    Parcourt chaque segment, obtient les paroles originales via la méthode choisie
+    ('whisper' audio classique ou 'ocr' sous-titres intégrés à la vidéo),
     puis traduit automatiquement vers `target_lang` (ou prépare un fichier manuel).
     """
     output_dir = Path(output_dir).resolve()
@@ -890,6 +918,8 @@ def transcrire_et_traduire(
     lang_info = config.get_language_info(target_lang)
     lang_tag = target_lang.upper()
     manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
+    method = config.resolve_transcription_method(transcription_method)
+    method_label = "OCR (sous-titres intégrés vidéo)" if method == "ocr" else "Whisper (transcription audio classique)"
 
     json_path = output_dir / "dialogues_traduits.json"
     if target_lang == "mg":
@@ -902,12 +932,14 @@ def transcrire_et_traduire(
     if manual_mode:
         print(f"📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION MANUELLE ({lang_info['flag']} {lang_info['name'].upper()})")
         print("=" * 60)
+        print(f"Méthode transcription  : {method_label}")
         print(f"Langue source demandée : {source_lang} (détection auto si 'auto')")
         print(f"Langue cible           : {lang_info['flag']} {lang_info['name']} ({target_lang})")
         print("Mode de traduction     : Manuel (répliques laissées vides à compléter)")
     else:
         print(f"📝 ÉTAPE 3 : TRANSCRIPTION & TRADUCTION AUTOMATIQUE ({lang_info['flag']} {lang_info['name'].upper()})")
         print("=" * 60)
+        print(f"Méthode transcription  : {method_label}")
         print(f"Langue source demandée : {source_lang} (détection auto si 'auto')")
         print(f"Langue cible           : {lang_info['flag']} {lang_info['name']} ({target_lang} / {lang_info['nllb_code']})")
         print(f"Moteur de traduction   : {translation_engine.upper()}")
@@ -934,10 +966,28 @@ def transcrire_et_traduire(
         target_lang=target_lang,
         translation_engine=translation_engine,
         manual_mode=manual_mode,
+        transcription_method=method,
+        ocr_languages=ocr_languages,
+        ocr_engine=ocr_engine,
     )
+
+    ocr_results_by_index: Dict[int, Tuple[str, str]] = {}
+    if method == "ocr":
+        from modules.ocr_subtitles import extract_subtitles_for_segments
+
+        ocr_results_by_index = extract_subtitles_for_segments(
+            segments_data=segments_data,
+            reader=trans_engine.ocr_reader,
+            video_path=video_path,
+            source_lang=source_lang,
+        )
 
     texts_dir = output_dir / "texts"
     texts_dir.mkdir(parents=True, exist_ok=True)
+    ocr_texts_dir: Optional[Path] = None
+    if method == "ocr":
+        ocr_texts_dir = output_dir / "ocr_texts"
+        ocr_texts_dir.mkdir(parents=True, exist_ok=True)
 
     dialogues = []
     total = len(segments_data)
@@ -950,17 +1000,27 @@ def transcrire_et_traduire(
         end = seg["end"]
         duration = seg["duration"]
         seg_text_file = texts_dir / f"text_{idx:05d}_{speaker}.txt"
+        ocr_text_file = (ocr_texts_dir / f"ocr_{idx:05d}_{speaker}.txt") if ocr_texts_dir is not None else None
 
         print(f"\n[{i}/{total}] Réplique de {speaker} ({start:.2f}s -> {end:.2f}s, {duration:.2f}s)")
 
-        # 1. Transcription Faster-Whisper
-        original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
-        if not original_text:
-            seg_text_file.write_text("", encoding="utf-8")
-            print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")
-            continue
-
-        print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
+        # 1. Extraction du texte (OCR sous-titres vidéo OU Faster-Whisper audio)
+        if method == "ocr":
+            original_text, lang_detected = ocr_results_by_index.get(int(idx), ("", "en"))
+            if ocr_text_file is not None:
+                ocr_text_file.write_text(original_text.strip(), encoding="utf-8")
+            if not original_text:
+                seg_text_file.write_text("", encoding="utf-8")
+                print("  (Aucun sous-titre OCR détecté, fichier texte vide créé, réplique ignorée)")
+                continue
+            print(f"  🔤 [OCR {lang_detected.upper()}] : \"{original_text}\"")
+        else:
+            original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
+            if not original_text:
+                seg_text_file.write_text("", encoding="utf-8")
+                print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")
+                continue
+            print(f"  🗣️ [{lang_detected.upper()}] : \"{original_text}\"")
 
         # 2. Traduction automatique vers `target_lang` OU mode manuel
         french_pivot_text: Optional[str] = None
@@ -1004,12 +1064,15 @@ def transcrire_et_traduire(
             "video_segment_path": seg.get("video_segment_path"),
             "music_segment_path": seg.get("music_segment_path"),
             "text_file": str(seg_text_file),
+            "transcription_method": method,
             "original_language": lang_detected,
             "original_text": original_text,
             "target_language": target_lang,
             "target_text": target_text,
             "french_text": target_text,  # Rétrocompatibilité
         }
+        if ocr_text_file is not None:
+            entry["ocr_text_file"] = str(ocr_text_file)
         if french_pivot_text:
             entry["french_pivot_text"] = french_pivot_text
         if target_lang == "mg":
@@ -1040,6 +1103,8 @@ def transcrire_et_traduire(
         print(f"✅ ÉTAPE 3 TERMINÉE : {len(dialogues)} réplique(s) traduite(s) en {lang_info['name']} ({lang_tag}) !")
         print(f"📄 Fichier JSON généré : {json_path}")
         print(f"📝 Fichiers texte individuels ({len(segments_data)}) : {texts_dir}")
+        if ocr_texts_dir is not None:
+            print(f"🔤 Fichiers texte OCR bruts ({len(segments_data)})  : {ocr_texts_dir}")
         print("=" * 70 + "\n")
 
     return dialogues
@@ -1047,14 +1112,25 @@ def transcrire_et_traduire(
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python step3_translation.py <chemin_segments_info.json> [dossier_sortie] [target_lang]")
+        print(
+            "Usage: python step3_translation.py <chemin_segments_info.json> "
+            "[dossier_sortie] [target_lang] [whisper|ocr] [video_path]"
+        )
         sys.exit(1)
 
     json_in = Path(sys.argv[1])
     out_dir = sys.argv[2] if len(sys.argv) >= 3 else json_in.parent
     tgt_lang = sys.argv[3] if len(sys.argv) >= 4 else config.TARGET_LANGUAGE
+    method_arg = sys.argv[4] if len(sys.argv) >= 5 else getattr(config, "TRANSCRIPTION_METHOD", "whisper")
+    video_arg = sys.argv[5] if len(sys.argv) >= 6 else None
 
     with open(json_in, "r", encoding="utf-8") as f_in:
         segments_input = json.load(f_in)
 
-    transcrire_et_traduire(segments_input, out_dir, target_lang=tgt_lang)
+    transcrire_et_traduire(
+        segments_input,
+        out_dir,
+        target_lang=tgt_lang,
+        transcription_method=method_arg,
+        video_path=video_arg,
+    )

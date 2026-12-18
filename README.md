@@ -143,5 +143,10 @@ python pipeline.py video.mp4 --target-lang mg --step 4
 
 # Spécifier le nombre connu d'acteurs principaux :
 python pipeline.py video.mp4 --speakers 2
+
+# Utiliser l'OCR au lieu de la transcription audio Whisper (vidéo avec sous-titres intégrés) :
+python main.py video.mp4 --transcription-method ocr --target-lang fr
+# (ou avec le raccourci --ocr et des langues OCR explicites : )
+python pipeline.py video.mp4 --ocr --ocr-langs en,fr --target-lang mg
 ```
 # traduiction_des_Film

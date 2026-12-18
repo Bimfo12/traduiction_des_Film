@@ -49,6 +49,9 @@ class FilmTranslationPipeline:
         target_lang: str | None = None,
         translation_engine: str | None = None,
         manual_translation: bool | None = None,
+        transcription_method: str | None = None,
+        ocr_languages: list[str] | str | None = None,
+        ocr_engine: str | None = None,
     ):
         self.video_path = Path(video_path).resolve()
         if not self.video_path.is_file():
@@ -92,6 +95,13 @@ class FilmTranslationPipeline:
             if manual_translation is None
             else bool(manual_translation)
         )
+        self.transcription_method = config.resolve_transcription_method(
+            transcription_method
+            if transcription_method is not None
+            else getattr(config, "TRANSCRIPTION_METHOD", "whisper")
+        )
+        self.ocr_languages = ocr_languages if ocr_languages is not None else getattr(config, "OCR_LANGUAGES", None)
+        self.ocr_engine = ocr_engine if ocr_engine is not None else getattr(config, "OCR_ENGINE", "auto")
 
         # Fichiers intermédiaires clés
         self.extracted_audio = self.work_dir / "audio_original.wav"
@@ -117,6 +127,21 @@ class FilmTranslationPipeline:
                     return config.resolve_language_code(item["target_language"])
             # Anciens caches sans target_language explicite
             return "fr" if data else None
+        except Exception:
+            return None
+
+    def get_cached_transcription_method(self) -> str | None:
+        """Retourne la méthode de transcription stockée dans dialogues_traduits.json si disponible."""
+        if not self.dialogues_json.is_file():
+            return None
+        try:
+            with open(self.dialogues_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for item in data:
+                if item.get("transcription_method"):
+                    return config.resolve_transcription_method(item["transcription_method"])
+            # Anciens caches sans transcription_method explicite -> Whisper
+            return "whisper" if data else None
         except Exception:
             return None
 
@@ -150,6 +175,12 @@ class FilmTranslationPipeline:
         print(f"🎯 Vidéo de sortie      : {self.output_video_path}")
         print(f"🌍 Langue source        : {self.source_lang}")
         print(f"🗣️ Langue cible         : {self.target_lang_info['flag']} {self.target_lang_info['name']} ({self.target_lang})")
+        trans_desc = (
+            "OCR (sous-titres intégrés vidéo)"
+            if self.transcription_method == "ocr"
+            else f"WHISPER ({self.whisper_model})"
+        )
+        print(f"📝 Transcription        : {trans_desc}")
         print(f"⚙️ Périphérique         : {self.device}")
         print(f"🎙️ Moteur TTS           : {tts_desc}")
         print(f"🎵 Conserver la musique : {'OUI (Demucs)' if self.preserve_music else 'NON'}")
@@ -235,7 +266,16 @@ class FilmTranslationPipeline:
                 "recalcul de la traduction et du doublage."
             )
 
-        need_step3 = start_step <= 3 or not self.dialogues_json.exists() or lang_mismatch
+        cached_method = self.get_cached_transcription_method()
+        method_mismatch = cached_method is not None and cached_method != self.transcription_method
+        if method_mismatch:
+            print(
+                f"\n🔄 Changement de méthode de transcription détecté "
+                f"({cached_method.upper()} → {self.transcription_method.upper()}) : "
+                "recalcul de l'étape 3 et du doublage."
+            )
+
+        need_step3 = start_step <= 3 or not self.dialogues_json.exists() or lang_mismatch or method_mismatch
         if need_step3:
             print("\n>>> LANCEMENT ÉTAPE 3/5...")
             dialogues = transcrire_et_traduire(
@@ -247,6 +287,10 @@ class FilmTranslationPipeline:
                 target_lang=self.target_lang,
                 translation_engine=self.translation_engine,
                 manual_mode=self.manual_translation,
+                transcription_method=self.transcription_method,
+                video_path=self.video_path,
+                ocr_languages=self.ocr_languages,
+                ocr_engine=self.ocr_engine,
             )
         else:
             print(f"\n⏩ Étape 3 ignorée (fichier existant pour {self.target_lang.upper()}: {self.dialogues_json})")
@@ -378,6 +422,32 @@ def parse_args():
         help="Nombre connu d'acteurs (si None, détection automatique par clustering)"
     )
     parser.add_argument(
+        "-m", "--transcription-method", "--transcription",
+        dest="transcription_method",
+        type=str,
+        default=getattr(config, "TRANSCRIPTION_METHOD", "whisper"),
+        choices=["whisper", "ocr", "audio", "classique", "sous-titres"],
+        help="Méthode de transcription : 'whisper' (audio classique, défaut) ou 'ocr' (sous-titres intégrés vidéo)"
+    )
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help="Raccourci pour activer la transcription par OCR des sous-titres intégrés (--transcription-method ocr)"
+    )
+    parser.add_argument(
+        "--ocr-langs",
+        type=str,
+        default=None,
+        help="Langues OCR séparées par des virgules (ex: 'en,fr' ou 'ch_sim,en'; défaut: auto selon la langue source)"
+    )
+    parser.add_argument(
+        "--ocr-engine",
+        type=str,
+        default=getattr(config, "OCR_ENGINE", "auto"),
+        choices=["auto", "easyocr", "tesseract"],
+        help="Moteur OCR à utiliser lorsque la méthode OCR est choisie ('auto', 'easyocr', 'tesseract')"
+    )
+    parser.add_argument(
         "--whisper-model",
         type=str,
         default=config.WHISPER_MODEL,
@@ -428,6 +498,8 @@ if __name__ == "__main__":
         print(config.format_supported_languages_table())
         sys.exit(0)
 
+    selected_method = "ocr" if args.ocr else args.transcription_method
+
     pipeline = FilmTranslationPipeline(
         video_path=args.video,
         output_video_path=args.output,
@@ -441,5 +513,8 @@ if __name__ == "__main__":
         target_lang=args.target_lang,
         translation_engine=args.translation_engine,
         manual_translation=True if args.manual else None,
+        transcription_method=selected_method,
+        ocr_languages=args.ocr_langs,
+        ocr_engine=args.ocr_engine,
     )
     pipeline.run_all(start_step=args.step)

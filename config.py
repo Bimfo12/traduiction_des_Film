@@ -45,9 +45,29 @@ MERGE_GAP_SECONDS = 0.80
 MIN_SEGMENT_SECONDS = 0.70
 
 # ---------------------------------------------------------------------------
-# Étape 3 : Transcription (Whisper) & Traduction Multilingue
+# Étape 3 : Transcription (Whisper ou OCR sous-titres) & Traduction Multilingue
 # ---------------------------------------------------------------------------
-# Langue source de la vidéo : "auto" (détection automatique via Whisper) ou code langue ("en", "fr", "mg", ...)
+# Méthode de transcription :
+# - "whisper" : transcription audio classique via Faster-Whisper
+# - "ocr"     : extraction par OCR des sous-titres intégrés dans la vidéo
+TRANSCRIPTION_METHOD = "whisper"
+
+# Paramètres OCR (utilisés lorsque TRANSCRIPTION_METHOD == "ocr")
+# Moteur OCR : "auto" (EasyOCR en priorité, repli Tesseract), "easyocr", ou "tesseract"
+OCR_ENGINE = "auto"
+# Langues OCR : None = déduit automatiquement de SOURCE_LANGUAGE (ou ['fr', 'en'] si 'auto')
+OCR_LANGUAGES = None
+# Zone de recherche des sous-titres dans l'image (ratios normalisés 0.0 -> 1.0)
+OCR_CROP_TOP_RATIO = 0.70
+OCR_CROP_BOTTOM_RATIO = 0.99
+OCR_CROP_LEFT_RATIO = 0.03
+OCR_CROP_RIGHT_RATIO = 0.97
+OCR_SAMPLE_FPS = 2.0
+OCR_MIN_CONFIDENCE = 0.35
+OCR_UPSCALE_MIN_HEIGHT = 720
+OCR_SIMILARITY_THRESHOLD = 0.85
+
+# Langue source de la vidéo : "auto" (détection automatique) ou code langue ("en", "fr", "mg", ...)
 SOURCE_LANGUAGE = "auto"
 
 # Langue cible par défaut : "fr" (Français), "mg" (Malgache), "en" (Anglais), "es", etc.
@@ -415,6 +435,39 @@ def resolve_language_code(lang_input: str | None, default: str = "fr") -> str:
 
     # Autorise un code NLLB direct (ex: "fra_Latn", "plt_Latn") ou un code ISO inconnu
     return raw if "_" in raw else cleaned
+
+
+TRANSCRIPTION_METHOD_ALIASES = {
+    "whisper": "whisper",
+    "audio": "whisper",
+    "classique": "whisper",
+    "classic": "whisper",
+    "transcription": "whisper",
+    "faster-whisper": "whisper",
+    "1": "whisper",
+    "ocr": "ocr",
+    "subtitle": "ocr",
+    "subtitles": "ocr",
+    "sous-titre": "ocr",
+    "sous-titres": "ocr",
+    "soustitre": "ocr",
+    "soustitres": "ocr",
+    "video": "ocr",
+    "2": "ocr",
+}
+
+
+def resolve_transcription_method(method_input: str | None, default: str = "whisper") -> str:
+    """Normalise le choix de méthode de transcription ('whisper' ou 'ocr')."""
+    if method_input is None or not str(method_input).strip():
+        return default
+    cleaned = str(method_input).strip().lower().replace("_", "-")
+    if cleaned in TRANSCRIPTION_METHOD_ALIASES:
+        return TRANSCRIPTION_METHOD_ALIASES[cleaned]
+    raise ValueError(
+        f"Méthode de transcription invalide : {method_input!r}. "
+        "Choix acceptés : 'whisper' (transcription audio classique) ou 'ocr' (sous-titres vidéo)."
+    )
 
 
 def get_language_info(lang_code: str) -> dict:
