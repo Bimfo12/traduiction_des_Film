@@ -65,23 +65,6 @@ def _prompt_source_language() -> str:
     return config.resolve_language_code(src, default="auto")
 
 
-def _prompt_transcription_method() -> str:
-    """Invite l'utilisateur à choisir entre la transcription audio classique et l'OCR vidéo."""
-    default_method = config.resolve_transcription_method(getattr(config, "TRANSCRIPTION_METHOD", "whisper"))
-    print("\n📝 Choisissez la méthode de transcription :")
-    print("  [1] Transcription audio classique (Faster-Whisper)")
-    print("  [2] OCR des sous-titres intégrés dans la vidéo")
-    default_num = "2" if default_method == "ocr" else "1"
-    choice = input(f"Votre choix (1/whisper ou 2/ocr, défaut: {default_num}) : ").strip()
-    if not choice:
-        return default_method
-    try:
-        return config.resolve_transcription_method(choice, default=default_method)
-    except ValueError as exc:
-        print(f"⚠️ {exc} Utilisation du mode par défaut ({default_method}).")
-        return default_method
-
-
 def main():
     # Si aucun argument n'est fourni, inviter l'utilisateur de manière interactive
     if len(sys.argv) == 1:
@@ -96,30 +79,21 @@ def main():
             print(f"❌ Fichier vidéo introuvable : {video_path}")
             sys.exit(1)
 
-        transcription_method = _prompt_transcription_method()
         source_lang = _prompt_source_language()
         target_lang = _prompt_target_language()
         target_info = config.get_language_info(target_lang)
-        method_label = "OCR (sous-titres intégrés)" if transcription_method == "ocr" else "Transcription audio classique (Whisper)"
-        print(f"\n✅ Méthode sélectionnée : {method_label}")
-        print(f"✅ Langue cible sélectionnée : {target_info['flag']} {target_info['name']} ({target_lang})")
+        print(f"\n✅ Langue cible sélectionnée : {target_info['flag']} {target_info['name']} ({target_lang})")
 
         pipeline = FilmTranslationPipeline(
             video_path=video_path,
             source_lang=source_lang,
             target_lang=target_lang,
-            transcription_method=transcription_method,
         )
 
         start_step = 1
         cached_lang = pipeline.get_cached_target_language()
-        cached_method = pipeline.get_cached_transcription_method()
-        if (
-            pipeline.dialogues_json.exists()
-            and cached_lang == pipeline.target_lang
-            and cached_method == pipeline.transcription_method
-        ):
-            print(f"\n✨ Des répliques déjà traduites en {target_info['name']} ({transcription_method.upper()}) existent pour ce film.")
+        if pipeline.dialogues_json.exists() and cached_lang == pipeline.target_lang:
+            print(f"\n✨ Des répliques déjà traduites en {target_info['name']} existent pour ce film.")
             print("Options disponibles :")
             print("  [1] Doublage vocal (Étape 4) & fusion finale (Étape 5) [Par défaut]")
             print("  [2] Tout recalculer depuis l'Étape 1 (Extraction, Diarisation, Traduction)")
@@ -128,7 +102,7 @@ def main():
         elif pipeline.segments_json.exists():
             print("\n✨ L'extraction audio et la diarisation des acteurs existent déjà pour ce film.")
             print("Options disponibles :")
-            print(f"  [1] Réutiliser la diarisation et transcrire/traduire en {target_info['name']} via {transcription_method.upper()} (Étape 3) [Par défaut]")
+            print(f"  [1] Réutiliser la diarisation et traduire en {target_info['name']} (Étape 3) [Par défaut]")
             print("  [2] Tout recalculer depuis l'Étape 1")
             choice = input("Votre choix (1 ou 2, défaut: 1) : ").strip()
             start_step = 1 if choice == "2" else 3
@@ -140,8 +114,6 @@ def main():
             print("🌍 Langues cibles supportées :")
             print(config.format_supported_languages_table())
             sys.exit(0)
-
-        selected_method = "ocr" if args.ocr else args.transcription_method
 
         pipeline = FilmTranslationPipeline(
             video_path=args.video,
@@ -156,9 +128,6 @@ def main():
             target_lang=args.target_lang,
             translation_engine=args.translation_engine,
             manual_translation=True if args.manual else None,
-            transcription_method=selected_method,
-            ocr_languages=args.ocr_langs,
-            ocr_engine=args.ocr_engine,
         )
         pipeline.run_all(start_step=args.step)
 
