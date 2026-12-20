@@ -84,6 +84,8 @@ TRANSLATION_MATCH_LENGTH = True
 TRANSLATION_LENGTH_TOLERANCE = 0.15  # Tolérance cible (±15 % par rapport au texte original)
 TRANSLATION_NUM_BEAMS = 6
 TRANSLATION_LENGTH_QUALITY_WEIGHT = 0.35
+# Longueur attendue de la traduction par rapport au texte source (le malgache est plus long que le français).
+TRANSLATION_LENGTH_RATIO = {"mg": 1.4}
 
 # ---------------------------------------------------------------------------
 # Étape 4 : Synthèse vocale & Clonage de Voix (Multilingue)

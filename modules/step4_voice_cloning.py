@@ -29,6 +29,7 @@ import config
 from clonnage_vocal import install_torchaudio_patch, patch_xtts_transformers_compat
 from pydub.silence import detect_nonsilent
 from modules.segment_sync import assembler_segment_video_musique_voix, get_media_duration
+from modules.malagasy_text import replace_numbers_with_words
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 install_torchaudio_patch()
@@ -334,6 +335,9 @@ class VoiceManager:
             raise RuntimeError(f"Aucun modèle MMS-TTS configuré pour la langue '{language}'.")
 
         model, tokenizer = self._load_mms_model(model_id)
+        if config.resolve_language_code(language) == "mg":
+            # Le tokenizer MMS malgache ignore les chiffres : on les lit en lettres.
+            text = replace_numbers_with_words(text)
         cleaned_text = self._normalize_text_for_mms(text)
         inputs = tokenizer(cleaned_text, return_tensors="pt")
         if inputs["input_ids"].numel() == 0:

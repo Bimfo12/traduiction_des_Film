@@ -273,6 +273,7 @@ def traduire_texte_longueur_proche(
     quality_weight: float = 0.35,
     max_length: int = 512,
     forced_bos_token_id: Optional[int] = None,
+    length_ratio: float = 1.0,
 ) -> str:
     """
     Traduit un texte (MarianMT ou NLLB-200) en sélectionnant une traduction complète et naturelle
@@ -301,6 +302,7 @@ def traduire_texte_longueur_proche(
                 quality_weight=quality_weight,
                 max_length=max_length,
                 forced_bos_token_id=forced_bos_token_id,
+                length_ratio=length_ratio,
             )
             for morceau in morceaux
         ]
@@ -319,7 +321,7 @@ def traduire_texte_longueur_proche(
         seq = translated.sequences[0] if hasattr(translated, "sequences") else translated[0]
         return tokenizer.decode(seq, skip_special_tokens=True).strip()
 
-    orig_len = _longueur_texte_effective(texte_propre)
+    orig_len = int(round(_longueur_texte_effective(texte_propre) * length_ratio))
     lower_bound = orig_len * (1.0 - tolerance)
     upper_bound = orig_len * (1.0 + tolerance)
 
@@ -812,6 +814,7 @@ class TranscripteurTraducteur:
             tgt_nllb = config.get_nllb_code(tgt_canonical)
             self.nllb_tokenizer.src_lang = src_nllb
             forced_bos_id = self._get_nllb_forced_bos_id(tgt_nllb)
+            length_ratio = float(getattr(config, "TRANSLATION_LENGTH_RATIO", {}).get(tgt_canonical, 1.0))
             return traduire_texte_longueur_proche(
                 text=text,
                 tokenizer=self.nllb_tokenizer,
@@ -822,6 +825,7 @@ class TranscripteurTraducteur:
                 num_beams=num_beams,
                 quality_weight=quality_weight,
                 forced_bos_token_id=forced_bos_id,
+                length_ratio=length_ratio,
             )
 
         return ""
