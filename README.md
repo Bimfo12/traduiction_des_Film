@@ -107,4 +107,17 @@ python pipeline.py video.mp4 --target-lang mg --step 4
 # Spécifier le nombre connu d'acteurs principaux :
 python pipeline.py video.mp4 --speakers 2
 ```
+
+### 4. Voix criées et malgache
+
+- **Voix criées** : Whisper retente avec un signal filtré puis avec le mixage original si Demucs a abîmé le cri
+  (réglages `WHISPER_*` dans `config.py`), le texte en MAJUSCULES est remis en casse de phrase avant traduction,
+  l'écrêtage est remplacé par une limitation de gain, et le volume du doublage est aligné sur la réplique
+  originale (`MATCH_ORIGINAL_LOUDNESS`).
+- **Diarisation** : `MAX_AUTO_SPEAKERS` évite un « acteur » par fenêtre ; utilisez `--speakers N` si vous connaissez le nombre.
+- **XTTS** : une génération trop longue/courte par rapport au texte est régénérée (`XTTS_MAX_ATTEMPTS`).
+- **Malgache** : nombres écrits en lettres, lettres hors vocabulaire MMS translittérées, pauses aux ponctuations,
+  NLLB 1.3B sur GPU (`MALAGASY_TRANSLATION_MODEL`).
+
+Tests : `venv/bin/python -m unittest discover -s tests`
 # traduiction_des_Film

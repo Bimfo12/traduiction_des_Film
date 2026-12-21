@@ -233,10 +233,12 @@ class CloneurVocalActeur:
         text: str,
         reference_segment: str | Path,
         output_file: str | Path,
-        language: str = "fr"
+        language: str = "fr",
+        generation_kwargs: Optional[Dict] = None,
     ) -> Path:
         """
         Génère une phrase en clonant la voix de l'acteur issu du segment donné.
+        `generation_kwargs` : réglages XTTS (temperature, top_k, top_p, repetition_penalty...).
         """
         ref_path = self.get_reference_audio(reference_segment)
         out_path = Path(output_file).resolve()
@@ -247,12 +249,25 @@ class CloneurVocalActeur:
         print(f"  • Texte FR         : \"{text}\"")
         print(f"  • Fichier cible    : {out_path.name}")
 
-        self.tts.tts_to_file(
-            text=text,
-            speaker_wav=str(ref_path),
-            language=language,
-            file_path=str(out_path)
-        )
+        kwargs = dict(generation_kwargs or {})
+        try:
+            self.tts.tts_to_file(
+                text=text,
+                speaker_wav=str(ref_path),
+                language=language,
+                file_path=str(out_path),
+                **kwargs,
+            )
+        except TypeError:
+            # Version de TTS qui n'accepte pas ces réglages : génération avec les valeurs par défaut
+            if not kwargs:
+                raise
+            self.tts.tts_to_file(
+                text=text,
+                speaker_wav=str(ref_path),
+                language=language,
+                file_path=str(out_path),
+            )
 
         print(f"✅ Voix générée avec succès : {out_path}")
         return out_path

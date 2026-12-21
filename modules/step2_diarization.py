@@ -22,6 +22,7 @@ from sklearn.cluster import AgglomerativeClustering
 from speechbrain.inference.speaker import EncoderClassifier
 
 import config
+from modules.audio_utils import clipping_ratio, limit_peak
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 _original_torchaudio_load = torchaudio.load
@@ -106,6 +107,41 @@ def _merge_close_speaker_clusters(
     return new_labels, mapping
 
 
+def _limit_speaker_clusters(
+    X: np.ndarray,
+    labels: np.ndarray,
+    max_speakers: int,
+    min_windows: int,
+) -> np.ndarray:
+    """
+    Rattache les clusters minuscules (souvent des voix criées ou bruitées) au locuteur
+    le plus proche, jusqu'à respecter `max_speakers` et `min_windows` fenêtres par cluster.
+    """
+    labels = np.asarray(labels).copy()
+    max_speakers = max(1, int(max_speakers))
+    min_windows = max(1, int(min_windows))
+
+    while True:
+        uniq, counts = np.unique(labels, return_counts=True)
+        if len(uniq) <= 1:
+            break
+        if len(uniq) <= max_speakers and counts.min() >= min_windows:
+            break
+
+        victim = int(uniq[int(np.argmin(counts))])
+        victim_centroid = X[labels == victim].mean(axis=0)
+        best_label, best_dist = None, None
+        for other in uniq:
+            if int(other) == victim:
+                continue
+            dist = _cosine_distance(victim_centroid, X[labels == other].mean(axis=0))
+            if best_dist is None or dist < best_dist:
+                best_label, best_dist = int(other), dist
+        labels[labels == victim] = best_label
+
+    return labels
+
+
 def _read_wav_slice(
     audio_path: Path,
     info,
@@ -140,8 +176,8 @@ def _write_wav(path: Path, data: np.ndarray, sample_rate: int) -> None:
     if data.size == 0:
         data = np.zeros((1, 1), dtype="float32")
 
-    # Sécurite anti-clipping
-    data = np.clip(data, -1.0, 1.0)
+    # Anti-clipping : réduit le gain plutôt que d'écrêter (les cris dépassent souvent 1.0 après Demucs)
+    data = limit_peak(data, 0.99)
 
     # Soundfile préfère parfois 1D pour le mono
     if data.ndim == 2 and data.shape[1] == 1:
@@ -195,8 +231,7 @@ def _normalize_rms(data: np.ndarray, target_rms: float = 0.12) -> np.ndarray:
     # Limite le gain pour ne pas amplifier excessivement le bruit.
     gain = min(max(gain, 0.25), 8.0)
 
-    data = data * gain
-    return np.clip(data, -0.95, 0.95).astype(np.float32)
+    return limit_peak(data * gain, 0.95)
 
 
 def _enforce_no_overlap(
@@ -314,10 +349,16 @@ def _choose_best_reference(
             else:
                 instability = 1.0
 
+            # Évite les références criées / saturées : elles donnent un clonage déformé
+            clip_penalty = 40.0 * clipping_ratio(mono)
+            loud_penalty = max(0.0, rms - 0.18) * 12.0
+
             score = (
                 -abs(duration - target_seconds)
                 - 3.0 * instability
-                + min(rms, 0.25) * 4.0
+                + min(rms, 0.15) * 4.0
+                - clip_penalty
+                - loud_penalty
             )
             result.append((score, mono, duration))
         return result
@@ -676,6 +717,21 @@ def separer_acteurs(
             linkage="average"
         )
         labels = clustering.fit_predict(X)
+
+    # Plafonne le nombre de locuteurs en mode automatique (évite 1 "acteur" par fenêtre)
+    max_auto_speakers = int(getattr(config, "MAX_AUTO_SPEAKERS", 0))
+    auto_mode = not (number_of_speakers is not None and number_of_speakers > 0)
+    if auto_mode and max_auto_speakers > 0 and len(np.unique(labels)) > 1:
+        before = len(np.unique(labels))
+        labels = _limit_speaker_clusters(
+            X,
+            labels,
+            max_speakers=max_auto_speakers,
+            min_windows=int(getattr(config, "MIN_CLUSTER_WINDOWS", 2)),
+        )
+        after = len(np.unique(labels))
+        if after != before:
+            print(f"Locuteurs regroupés (max {max_auto_speakers}, clusters >= {getattr(config, 'MIN_CLUSTER_WINDOWS', 2)} fenêtres) : {before} -> {after}")
 
     # Fusion des clusters trop proches (stabilise les locuteurs)
     merge_threshold = float(getattr(__import__("config"), "SPEAKER_MERGE_DISTANCE_THRESHOLD", 0.0))

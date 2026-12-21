@@ -58,9 +58,23 @@ MANUAL_TRANSLATION = False
 DIALOGUES_MALGACHE_TXT = "dialogues_malgache.txt"
 
 # Modèle Whisper ("tiny", "base", "small", "medium", "large-v3")
-WHISPER_MODEL = "small"
+WHISPER_MODEL = "medium" if USE_CUDA else "small"
 WHISPER_COMPUTE_TYPE = "float16" if USE_CUDA else "int8"
 WHISPER_BEAM_SIZE = 5
+
+# Robustesse aux voix criées / saturées : Whisper écarte volontiers ces extraits
+# (no_speech_threshold / log_prob_threshold) ou renvoie du bruit. On désactive ces
+# filtres internes, on retente avec un repli de températures, puis on compare
+# plusieurs versions du signal (voix seule, voix filtrée, mixage original).
+WHISPER_TEMPERATURES = [0.0, 0.2, 0.4, 0.6]
+WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4
+WHISPER_RETRY_DIFFICULT_AUDIO = True
+WHISPER_RETRY_MIN_AVG_LOGPROB = -0.9   # en dessous : on teste les autres variantes audio
+WHISPER_ACCEPT_MIN_AVG_LOGPROB = -1.8  # en dessous : réplique considérée comme du bruit
+WHISPER_RETRY_MAX_NO_SPEECH_PROB = 0.6
+WHISPER_REJECT_NO_SPEECH_PROB = 0.85   # no_speech au-dessus ET logprob < -1.0 : bruit pur, on ignore
+WHISPER_LANGUAGE_RETRY_PROB = 0.5      # langue auto peu fiable -> langue dominante du film
+NORMALIZE_SHOUTED_TEXT = True          # "WORTHY!" -> "Worthy !" avant traduction
 
 # Moteur de traduction automatique :
 # - "auto"   : MarianMT pour EN->FR (rapide) et NLLB-200 multilingue pour toutes les autres paires (y compris Malgache)
@@ -68,6 +82,9 @@ WHISPER_BEAM_SIZE = 5
 # - "marian" : force MarianMT (TRANSLATION_MODEL)
 TRANSLATION_ENGINE = "auto"
 MULTILINGUAL_TRANSLATION_MODEL = "facebook/nllb-200-distilled-600M"
+# Modèle NLLB plus précis pour le malgache (source ou cible), nettement meilleur que le 600M.
+# Mettre None pour garder MULTILINGUAL_TRANSLATION_MODEL.
+MALAGASY_TRANSLATION_MODEL = "facebook/nllb-200-distilled-1.3B" if USE_CUDA else None
 TRANSLATION_MODEL = "Helsinki-NLP/opus-mt-en-fr"
 
 # Pour la traduction vers le malgache depuis une autre langue que le français :
@@ -91,11 +108,29 @@ XTTS_LANGUAGE = "fr"
 MMS_TTS_MODELS = {
     "mg": "facebook/mms-tts-mlg",
 }
+# Réglages VITS de MMS-TTS (malgache). Un bruit plus faible donne une voix plus stable
+# et plus intelligible; speaking_rate > 1.0 accélère le débit.
+MMS_NOISE_SCALE = 0.5
+MMS_NOISE_SCALE_DURATION = 0.6
+MMS_SPEAKING_RATE = 1.0
+MMS_SENTENCE_PAUSE_SECONDS = 0.18  # pause insérée à la place de la ponctuation (ignorée par MMS)
+MMS_MAX_CHARS_PER_CHUNK = 160      # VITS se dégrade sur les très longues phrases
 # Conversion vocale (Option 1) : transfère la voix de référence de l'acteur sur
 # l'audio généré par MMS-TTS (ex: Malgache avec facebook/mms-tts-mlg + FreeVC24).
 MMS_ENABLE_VOICE_CONVERSION = True
 VOICE_CONVERSION_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
 TTS_SAMPLE_RATE = 24000
+# Paramètres de génération XTTS (stabilité / absence d'hallucination)
+XTTS_REPETITION_PENALTY = 10.0  # valeurs par défaut de XTTS v2, ajustables
+XTTS_TOP_K = 50
+XTTS_TOP_P = 0.85
+XTTS_MAX_ATTEMPTS = 3          # régénère si XTTS bavarde ou s'arrête trop tôt
+XTTS_MAX_DURATION_RATIO = 2.2  # durée générée / durée attendue au-delà de laquelle on retente
+XTTS_MIN_DURATION_RATIO = 0.35
+# Aligne le volume de la voix doublée sur celui de la réplique originale (cris, chuchotements)
+MATCH_ORIGINAL_LOUDNESS = True
+LOUDNESS_MAX_GAIN_DB = 9.0
+LOUDNESS_MIN_GAIN_DB = -9.0
 TTS_MIN_SPEED = 0.95
 TTS_MAX_SPEED = 1.12
 REUSE_TTS_CACHE = False
@@ -529,6 +564,13 @@ USE_DUCKING = True
 # ---------------------------------------------------------------------------
 # Diarisation : fusion des clusters de locuteurs trop proches
 # ---------------------------------------------------------------------------
+# Nombre maximal de locuteurs en détection automatique. Les voix criées ont une
+# empreinte différente de la voix normale: sans plafond, chaque fenêtre devient
+# un "acteur" (ex: 111 acteurs pour 169 fenêtres). Les petits clusters sont
+# rattachés au locuteur le plus proche.
+MAX_AUTO_SPEAKERS = 8
+MIN_CLUSTER_WINDOWS = 2
+
 # Fusionne après clustering les clusters dont la distance cosine est inférieure
 # à ce seuil. 0.25 est un bon compromis (0.0 = désactivé).
 SPEAKER_MERGE_DISTANCE_THRESHOLD = 0.25

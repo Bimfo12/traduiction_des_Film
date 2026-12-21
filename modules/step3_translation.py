@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Tuple
 # Permet l'import direct de config quel que soit le dossier d'exécution
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np
 import torch
 from faster_whisper import WhisperModel
 
@@ -51,6 +52,35 @@ except ImportError:
     pass
 
 import config
+from modules import audio_utils
+
+# Phrases que Whisper invente sur du bruit ou des cris inintelligibles
+_HALLUCINATIONS_WHISPER = {
+    "thank you", "thanks for watching", "thank you for watching", "you", "bye",
+    "merci", "merci d'avoir regardé cette vidéo", "sous-titres réalisés par la communauté d'amara.org",
+    "sous-titrage st' 501", "subtitles by the amara.org community",
+}
+
+
+def _normaliser_cle(texte: str) -> str:
+    return re.sub(r"[^\w' ]+", "", texte.lower()).strip()
+
+
+def _est_hallucination(texte: str) -> bool:
+    return _normaliser_cle(texte) in _HALLUCINATIONS_WHISPER
+
+
+def _normaliser_texte_crie(texte: str) -> str:
+    """
+    Whisper transcrit souvent les cris en MAJUSCULES ("WORTHY!"), ce qui dégrade fortement
+    les modèles de traduction. On repasse en casse de phrase en conservant la ponctuation.
+    """
+    lettres = [c for c in texte if c.isalpha()]
+    if len(lettres) < 3 or sum(c.isupper() for c in lettres) / len(lettres) < 0.7:
+        return texte
+    minuscule = re.sub(r"[^\W\d_]+(?:'[^\W\d_]+)*", lambda m: m.group(0).lower(), texte)
+    minuscule = re.sub(r"\bi\b", "I", minuscule)
+    return re.sub(r"(^|[.!?]\s+)([^\W\d_])", lambda m: m.group(1) + m.group(2).upper(), minuscule)
 
 
 def _estimer_duree_paroles(texte: str, caracteres_par_seconde: float = 14.0) -> float:
@@ -646,6 +676,11 @@ class TranscripteurTraducteur:
         self.target_lang = config.resolve_language_code(target_lang)
         self.translation_engine = (translation_engine or "auto").strip().lower()
         self.multilingual_model_name = multilingual_model_name
+        mg_model = getattr(config, "MALAGASY_TRANSLATION_MODEL", None)
+        default_model = getattr(config, "MULTILINGUAL_TRANSLATION_MODEL", multilingual_model_name)
+        if mg_model and "mg" in (self.target_lang, self.source_lang) and multilingual_model_name == default_model:
+            self.multilingual_model_name = mg_model
+        self._language_votes: Dict[str, int] = {}
         self.manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
 
         whisper_device = device
@@ -711,31 +746,100 @@ class TranscripteurTraducteur:
             print(f"⚠️ NLLB-200 non disponible ({e}), repli sur le texte original / mode manuel.")
             return False
 
-    def transcrire_audio(self, audio_path: str | Path) -> Tuple[str, str]:
+    def _lancer_whisper(self, audio, language: Optional[str]) -> Dict:
+        """Transcrit un signal (chemin ou tableau 16 kHz) et retourne texte + indicateurs de confiance."""
+        segments, info = self.whisper.transcribe(
+            audio,
+            language=language,
+            beam_size=config.WHISPER_BEAM_SIZE,
+            # Les fichiers sont déjà des répliques découpées par la diarisation : le VAD de Whisper
+            # supprimerait le début ou la fin d'une phrase criée.
+            vad_filter=False,
+            condition_on_previous_text=False,
+            temperature=list(config.WHISPER_TEMPERATURES),
+            compression_ratio_threshold=config.WHISPER_COMPRESSION_RATIO_THRESHOLD,
+            # Par défaut Whisper jette les cris (no_speech élevé + logprob faible) : on filtre nous-mêmes.
+            log_prob_threshold=None,
+            no_speech_threshold=None,
+        )
+        kept = [seg for seg in segments if seg.text.strip()]
+        text = " ".join(seg.text.strip() for seg in kept).strip()
+        if kept:
+            weights = [max(seg.end - seg.start, 0.05) for seg in kept]
+            avg_logprob = float(np.average([seg.avg_logprob for seg in kept], weights=weights))
+            no_speech = float(np.average([seg.no_speech_prob for seg in kept], weights=weights))
+        else:
+            avg_logprob, no_speech = -99.0, 1.0
+        return {
+            "text": text,
+            "avg_logprob": avg_logprob,
+            "no_speech_prob": no_speech,
+            "language": getattr(info, "language", None),
+            "language_probability": float(getattr(info, "language_probability", 1.0) or 0.0),
+        }
+
+    def _langue_dominante(self) -> Optional[str]:
+        total = sum(self._language_votes.values())
+        if total < 5:
+            return None
+        lang, votes = max(self._language_votes.items(), key=lambda kv: kv[1])
+        return lang if votes / total >= 0.7 else None
+
+    @staticmethod
+    def _score_resultat(res: Dict) -> float:
+        if not res["text"] or _est_hallucination(res["text"]):
+            return -100.0
+        return res["avg_logprob"] - 1.5 * max(0.0, res["no_speech_prob"] - 0.5)
+
+    def _est_confiant(self, res: Dict) -> bool:
+        return (
+            bool(res["text"])
+            and not _est_hallucination(res["text"])
+            and res["avg_logprob"] >= config.WHISPER_RETRY_MIN_AVG_LOGPROB
+            and res["no_speech_prob"] <= config.WHISPER_RETRY_MAX_NO_SPEECH_PROB
+        )
+
+    def transcrire_audio(
+        self,
+        audio_path: str | Path,
+        fallback_audio_path: str | Path | None = None,
+        start: float | None = None,
+        end: float | None = None,
+    ) -> Tuple[str, str]:
         """
         Transcrit un segment audio.
         Détecte automatiquement la langue parlée si source_lang est 'auto'.
+
+        Les voix criées / saturées sont reprises avec d'autres traitements du signal
+        (filtre passe-bande, puis mixage original `fallback_audio_path` sur [start, end])
+        et on garde la transcription la plus fiable.
 
         Retourne : (texte_transcrit, langue_detectee)
         """
         lang_param = None if (not self.source_lang or self.source_lang.lower() == "auto") else self.source_lang
 
-        def _run_transcribe():
-            segments, info = self.whisper.transcribe(
-                str(audio_path),
-                language=lang_param,
-                beam_size=config.WHISPER_BEAM_SIZE,
-                # Les fichiers sont déjà des répliques découpées par la diarisation.
-                # Le VAD de Whisper sur un clip court peut supprimer le début ou la fin
-                # d'une phrase; laisser Whisper transcrire le clip complet préserve le contexte.
-                vad_filter=False,
-                condition_on_previous_text=True,
-            )
-            texts = [segment.text.strip() for segment in segments if segment.text.strip()]
-            return texts, info
+        samples, sr = audio_utils.read_mono_slice(audio_path)
+        candidates: List[Tuple[np.ndarray, str]] = [(audio_utils.prepare_for_whisper(samples, sr, "normal"), "normal")]
+        if config.WHISPER_RETRY_DIFFICULT_AUDIO:
+            candidates.append((audio_utils.prepare_for_whisper(samples, sr, "bandpass"), "bandpass"))
+            if fallback_audio_path and start is not None and end is not None and Path(fallback_audio_path).is_file():
+                mix, mix_sr = audio_utils.read_mono_slice(fallback_audio_path, start, end)
+                if mix.size:
+                    candidates.append((audio_utils.prepare_for_whisper(mix, mix_sr, "normal"), "mixage"))
+
+        def _run_all() -> Dict:
+            best: Optional[Dict] = None
+            for audio, label in candidates:
+                res = self._lancer_whisper(audio, lang_param)
+                res["variant"] = label
+                if best is None or self._score_resultat(res) > self._score_resultat(best):
+                    best = res
+                if self._est_confiant(res):
+                    break
+            return best
 
         try:
-            texts, info = _run_transcribe()
+            best = _run_all()
         except RuntimeError as exc:
             err_msg = str(exc).lower()
             if self.whisper_device == "cuda" and ("libcublas" in err_msg or "cudnn" in err_msg):
@@ -746,12 +850,35 @@ class TranscripteurTraducteur:
                     device="cpu",
                     compute_type="int8"
                 )
-                texts, info = _run_transcribe()
+                best = _run_all()
             else:
                 raise
 
-        detected_lang = getattr(info, "language", self.source_lang or "inconnu")
-        return " ".join(texts).strip(), detected_lang
+        # Langue auto peu fiable (typique d'un cri) : on réessaie avec la langue dominante du film
+        detected = best.get("language") or self.source_lang or "inconnu"
+        if lang_param is None:
+            dominant = self._langue_dominante()
+            if (
+                dominant
+                and detected != dominant
+                and best["language_probability"] < config.WHISPER_LANGUAGE_RETRY_PROB
+            ):
+                audio = candidates[0][0]
+                retry = self._lancer_whisper(audio, dominant)
+                retry["variant"] = best["variant"]
+                if self._score_resultat(retry) >= self._score_resultat(best) - 0.3:
+                    best, detected = retry, dominant
+                    best["language"] = dominant
+            elif best["text"] and best["language_probability"] >= 0.7:
+                self._language_votes[detected] = self._language_votes.get(detected, 0) + 1
+
+        text = best["text"]
+        bruit = best["no_speech_prob"] > config.WHISPER_REJECT_NO_SPEECH_PROB and best["avg_logprob"] < -1.0
+        if not text or _est_hallucination(text) or bruit or best["avg_logprob"] < config.WHISPER_ACCEPT_MIN_AVG_LOGPROB:
+            return "", detected
+        if best["variant"] != "normal":
+            print(f"  🔁 Transcription retrouvée via la variante « {best['variant']} » (voix forte/saturée).")
+        return text, detected
 
     def _get_nllb_forced_bos_id(self, tgt_nllb: str) -> Optional[int]:
         if self.nllb_tokenizer is None:
@@ -826,6 +953,8 @@ class TranscripteurTraducteur:
         """
         if not text or not text.strip():
             return "", None
+        if getattr(config, "NORMALIZE_SHOUTED_TEXT", True):
+            text = _normaliser_texte_crie(text)
 
         effective_src = detected_source_lang if self.source_lang == "auto" else self.source_lang
         src_canonical = config.resolve_language_code(effective_src, default=effective_src or "en") if effective_src else "en"
@@ -925,6 +1054,11 @@ def transcrire_et_traduire(
     texts_dir = output_dir / "texts"
     texts_dir.mkdir(parents=True, exist_ok=True)
 
+    # Mixage original (voix + musique) : dernier recours quand Demucs a abîmé une voix criée
+    original_mix_path = output_dir / "audio_original.wav"
+    if not original_mix_path.is_file():
+        original_mix_path = None
+
     dialogues = []
     total = len(segments_data)
 
@@ -940,7 +1074,12 @@ def transcrire_et_traduire(
         print(f"\n[{i}/{total}] Réplique de {speaker} ({start:.2f}s -> {end:.2f}s, {duration:.2f}s)")
 
         # 1. Transcription Faster-Whisper
-        original_text, lang_detected = trans_engine.transcrire_audio(audio_file)
+        original_text, lang_detected = trans_engine.transcrire_audio(
+            audio_file,
+            fallback_audio_path=original_mix_path,
+            start=start,
+            end=end,
+        )
         if not original_text:
             seg_text_file.write_text("", encoding="utf-8")
             print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")

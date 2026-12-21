@@ -28,6 +28,7 @@ import config
 from clonnage_vocal import install_torchaudio_patch, patch_xtts_transformers_compat
 from pydub.silence import detect_nonsilent
 from modules.segment_sync import assembler_segment_video_musique_voix, get_media_duration
+from modules import audio_utils, malagasy_text
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 install_torchaudio_patch()
@@ -157,6 +158,10 @@ class VoiceManager:
         model = VitsModel.from_pretrained(model_id)
         model.to(self.device)
         model.eval()
+        # VITS est stochastique : moins de bruit = voix plus stable et plus intelligible
+        model.noise_scale = float(getattr(config, "MMS_NOISE_SCALE", model.noise_scale))
+        model.noise_scale_duration = float(getattr(config, "MMS_NOISE_SCALE_DURATION", model.noise_scale_duration))
+        model.speaking_rate = float(getattr(config, "MMS_SPEAKING_RATE", model.speaking_rate))
         self._mms_models[model_id] = (model, tokenizer)
         sr = int(getattr(model.config, "sampling_rate", 16000))
         print(f"✓ Modèle MMS-TTS prêt : {model_id} ({sr} Hz)")
@@ -183,6 +188,24 @@ class VoiceManager:
             cleaned = cleaned.replace(src_ch, dst_ch)
         return re.sub(r"\s+", " ", cleaned).strip()
 
+    def _mms_waveform(self, model, tokenizer, text: str, model_id: str) -> np.ndarray | None:
+        """Génère la forme d'onde MMS d'un morceau de texte (None si rien à prononcer)."""
+        if not text.strip():
+            return None
+        inputs = tokenizer(text, return_tensors="pt")
+        if inputs["input_ids"].numel() == 0:
+            alnum_only = re.sub(r"[^\w\s'-]", " ", text).strip()
+            inputs = tokenizer(alnum_only, return_tensors="pt")
+        if inputs["input_ids"].numel() == 0:
+            return None
+        inputs = {key: val.to(self.device) for key, val in inputs.items()}
+        with torch.no_grad():
+            waveform = model(**inputs).waveform
+        audio_np = waveform[0].detach().cpu().float().numpy()
+        if audio_np.size == 0:
+            raise RuntimeError(f"Waveform vide générée par {model_id}.")
+        return audio_np
+
     def _speak_mms(
         self,
         text: str,
@@ -199,24 +222,34 @@ class VoiceManager:
             raise RuntimeError(f"Aucun modèle MMS-TTS configuré pour la langue '{language}'.")
 
         model, tokenizer = self._load_mms_model(model_id)
-        cleaned_text = self._normalize_text_for_mms(text)
-        inputs = tokenizer(cleaned_text, return_tensors="pt")
-        if inputs["input_ids"].numel() == 0:
-            alnum_only = re.sub(r"[^\w\s'-]", " ", cleaned_text).strip()
-            inputs = tokenizer(alnum_only, return_tensors="pt")
-        if inputs["input_ids"].numel() == 0:
+        sampling_rate = int(getattr(model.config, "sampling_rate", 16000))
+
+        if language == "mg":
+            # Chiffres -> mots, lettres hors vocabulaire translittérées, pauses aux ponctuations
+            chunks = malagasy_text.prepare_chunks(
+                text, max_chars=int(getattr(config, "MMS_MAX_CHARS_PER_CHUNK", 160))
+            )
+        else:
+            chunks = [(self._normalize_text_for_mms(text), "none")]
+
+        pause_sec = float(getattr(config, "MMS_SENTENCE_PAUSE_SECONDS", 0.18))
+        pause_lengths = {"strong": pause_sec, "weak": pause_sec * 0.6, "none": 0.0}
+        pieces: List[np.ndarray] = []
+        for idx, (chunk, pause) in enumerate(chunks):
+            wave = self._mms_waveform(model, tokenizer, chunk, model_id)
+            if wave is None:
+                continue
+            pieces.append(wave)
+            if pause_lengths[pause] > 0 and idx < len(chunks) - 1:
+                pieces.append(np.zeros(int(pause_lengths[pause] * sampling_rate), dtype=np.float32))
+
+        if not pieces:
             raise ValueError(f"Texte impossible à tokeniser pour {model_id} : {text!r}")
 
-        inputs = {key: val.to(self.device) for key, val in inputs.items()}
-        with torch.no_grad():
-            waveform = model(**inputs).waveform
-
-        audio_np = waveform[0].detach().cpu().float().numpy()
-        if audio_np.size == 0:
-            raise RuntimeError(f"Waveform vide générée par {model_id}.")
-
-        audio_np = np.clip(audio_np, -1.0, 1.0)
-        sampling_rate = int(getattr(model.config, "sampling_rate", 16000))
+        audio_np = np.clip(np.concatenate(pieces), -1.0, 1.0)
+        peak = float(np.max(np.abs(audio_np)))
+        if peak > 1e-6:
+            audio_np = audio_np * (0.9 / peak)
 
         # Si un modèle de conversion vocale et une référence d'acteur sont disponibles,
         # on génère d'abord l'audio MMS temporaire puis on transfère le timbre de l'acteur.
@@ -239,6 +272,7 @@ class VoiceManager:
                     file_path=str(output_path),
                 )
                 if output_path.is_file() and output_path.stat().st_size > 1000:
+                    audio_utils.normalize_peak_file(output_path, 0.9)
                     return output_path
                 raise RuntimeError("Fichier de sortie FreeVC24 vide ou trop petit.")
             except Exception as exc:
@@ -250,6 +284,92 @@ class VoiceManager:
 
         sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
         return output_path
+
+    @staticmethod
+    def _xtts_generation_kwargs(temperature_offset: float = 0.0) -> Dict:
+        kwargs = {
+            "repetition_penalty": float(getattr(config, "XTTS_REPETITION_PENALTY", 10.0)),
+            "top_k": int(getattr(config, "XTTS_TOP_K", 50)),
+            "top_p": float(getattr(config, "XTTS_TOP_P", 0.85)),
+        }
+        temperature = float(getattr(config, "XTTS_TEMPERATURE", 0.0))
+        if temperature > 0:
+            kwargs["temperature"] = max(0.1, temperature + temperature_offset)
+        return kwargs
+
+    def _xtts_once(self, speaker: str, text: str, ref_source: str, xtts_lang: str, output_path: Path, kwargs: Dict) -> None:
+        """Une génération XTTS (cloneur personnalisé, sinon XTTS direct)."""
+        if self.cloneur is not None:
+            try:
+                self.cloneur.cloner_voix(
+                    text=text,
+                    reference_segment=ref_source,
+                    output_file=output_path,
+                    language=xtts_lang,
+                    generation_kwargs=kwargs,
+                )
+                return
+            except Exception as e:
+                if self.xtts is None:
+                    raise
+                print(f"  ⚠️ CloneurVocalActeur en échec pour {speaker} ({e}), essai XTTS direct...")
+
+        try:
+            try:
+                self.xtts.tts_to_file(
+                    text=text, speaker_wav=ref_source, language=xtts_lang, file_path=str(output_path), **kwargs
+                )
+            except TypeError:
+                self.xtts.tts_to_file(
+                    text=text, speaker_wav=ref_source, language=xtts_lang, file_path=str(output_path)
+                )
+        except Exception as e:
+            hint = ""
+            if "get_seq_length" in str(e):
+                hint = " (incompatibilité transformers >= 5.x : installez 'transformers>=4.43.0,<5.0.0' et redémarrez le runtime)"
+            raise RuntimeError(f"Échec du clonage XTTS pour {speaker} : {e}{hint}") from e
+
+    def _speak_xtts_stable(self, speaker: str, text: str, ref_source: str, xtts_lang: str, output_path: Path) -> Path:
+        """
+        XTTS « bavarde » parfois sur les textes très courts (ex: un mot qui dure 12 s) ou s'arrête trop tôt.
+        On compare la durée parlée à la durée attendue et on régénère (autre graine, température plus
+        basse) en gardant la meilleure tentative.
+        """
+        max_attempts = max(1, int(getattr(config, "XTTS_MAX_ATTEMPTS", 3)))
+        max_ratio = float(getattr(config, "XTTS_MAX_DURATION_RATIO", 2.2))
+        min_ratio = float(getattr(config, "XTTS_MIN_DURATION_RATIO", 0.35))
+        expected = max(0.8, len(text.strip()) / float(getattr(config, "TTS_CHARS_PER_SEC", 14.0)))
+        base_seed = torch.initial_seed() % 2147483647
+
+        best_path: Path | None = None
+        best_error = float("inf")
+        try:
+            for attempt in range(max_attempts):
+                candidate = output_path.with_name(f"{output_path.stem}_try{attempt}.wav")
+                if attempt:
+                    torch.manual_seed((base_seed + 1009 * attempt) % 2147483647)
+                self._xtts_once(
+                    speaker, text, ref_source, xtts_lang, candidate,
+                    self._xtts_generation_kwargs(-0.08 * attempt),
+                )
+                samples, sr = audio_utils.read_mono_slice(candidate)
+                duration = audio_utils.speech_duration(samples, sr)
+                ratio = duration / expected
+                error = abs(np.log(max(ratio, 1e-3)))
+                if error < best_error:
+                    if best_path is not None:
+                        best_path.unlink(missing_ok=True)
+                    best_path, best_error = candidate, error
+                else:
+                    candidate.unlink(missing_ok=True)
+                if min_ratio <= ratio <= max_ratio:
+                    break
+                print(f"  ↻ XTTS : {duration:.1f}s pour ~{expected:.1f}s attendues, nouvelle tentative ({attempt + 1}/{max_attempts}).")
+            shutil.move(str(best_path), str(output_path))
+            return output_path
+        finally:
+            for leftover in output_path.parent.glob(f"{output_path.stem}_try*.wav"):
+                leftover.unlink(missing_ok=True)
 
     def register_voice(self, speaker: str, voice_file: str | Path):
         """Enregistre ou met à jour la référence vocale d'un acteur."""
@@ -299,40 +419,11 @@ class VoiceManager:
                     f"Aucune référence vocale valide trouvée pour l'acteur {speaker}."
                 )
 
-            # Si le cloneur personnalisé est disponible
-            if self.cloneur is not None:
-                try:
-                    self.cloneur.cloner_voix(
-                        text=text,
-                        reference_segment=ref_source,
-                        output_file=output_path,
-                        language=xtts_lang,
-                    )
-                    return output_path
-                except Exception as e:
-                    print(f"  ⚠️ CloneurVocalActeur en échec pour {speaker} ({e}), essai XTTS direct...")
-
-            # Repli XTTS direct
-            if self.xtts is not None:
-                try:
-                    self.xtts.tts_to_file(
-                        text=text,
-                        speaker_wav=ref_source,
-                        language=xtts_lang,
-                        file_path=str(output_path)
-                    )
-                    return output_path
-                except Exception as e:
-                    hint = ""
-                    if "get_seq_length" in str(e):
-                        hint = " (incompatibilité transformers >= 5.x : installez 'transformers>=4.43.0,<5.0.0' et redémarrez le runtime)"
-                    raise RuntimeError(
-                        f"Échec du clonage XTTS pour {speaker} : {e}{hint}"
-                    ) from e
-
-            raise RuntimeError(
-                f"Aucun extrait de référence valide pour cloner la voix de {speaker}."
-            )
+            if self.cloneur is None and self.xtts is None:
+                raise RuntimeError(
+                    f"Aucun extrait de référence valide pour cloner la voix de {speaker}."
+                )
+            return self._speak_xtts_stable(speaker, text, ref_source, xtts_lang, output_path)
 
         # Méthode 3 : gTTS (Google TTS)
         gtts_lang = lang_info.get("gtts_code") or lang_code
@@ -360,6 +451,25 @@ class VoiceManager:
 
         return output_path
 
+
+
+def _aligner_volume_sur_original(tts_path: Path, original_path: str | Path | None) -> None:
+    """Raccorde le volume de la voix doublée à celui de la réplique originale (cris, murmures)."""
+    if not getattr(config, "MATCH_ORIGINAL_LOUDNESS", True):
+        return
+    if not original_path or not os.path.isfile(str(original_path)):
+        return
+    try:
+        gain = audio_utils.match_loudness_file(
+            tts_path,
+            original_path,
+            min_gain_db=float(getattr(config, "LOUDNESS_MIN_GAIN_DB", -9.0)),
+            max_gain_db=float(getattr(config, "LOUDNESS_MAX_GAIN_DB", 9.0)),
+        )
+        if gain != 1.0:
+            print(f"  🔊 Volume aligné sur l'original (gain {20 * np.log10(gain):+.1f} dB).")
+    except Exception as exc:
+        print(f"  ⚠️ Alignement du volume impossible ({exc}).")
 
 
 def trim_edge_silence(
@@ -713,6 +823,7 @@ def generer_doublage(
                     reference_wav=ref_segment
                 )
                 source_file = raw_tts_file
+                _aligner_volume_sur_original(raw_tts_file, dialog.get("audio_segment_original"))
 
             # 2. Ajustement de la durée pour caler au timing exact du film
             success, real_duration_ms = fit_audio_duration(
@@ -889,6 +1000,7 @@ def _synthetiser_voix_normale(
             reference_wav=ref_segment,
         )
         source_file = raw_tts_file
+        _aligner_volume_sur_original(raw_tts_file, fallback_audio)
 
     audio = AudioSegment.from_file(str(source_file))
     audio = trim_edge_silence(audio, silence_thresh_offset=18, min_silence_len=100, keep_ms=40)
