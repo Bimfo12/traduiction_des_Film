@@ -70,6 +70,68 @@ def _est_hallucination(texte: str) -> bool:
     return _normaliser_cle(texte) in _HALLUCINATIONS_WHISPER
 
 
+# Sous-titres / génériques que Whisper invente sur de la musique ou du bruit
+_MOTIFS_PARASITES = re.compile(
+    r"\(eu\)|amara\.org|sous-titr|subtitle|заставк|музык|♪|©|www\.|\.com\b|^\s*[\[(].*[\])]\s*$",
+    re.IGNORECASE,
+)
+_INTERJECTION = re.compile(r"^(?:a+h*|ah+|o+h*|oh+|n+o+|e+h+|h+a+|u+h+|ye+a+h*|hey|wo+a?h*)$", re.IGNORECASE)
+
+
+def _cle_mot(mot: str) -> str:
+    return re.sub(r"[^\w']+", "", mot.lower())
+
+
+def _supprimer_boucles(mots: List[str]) -> List[str]:
+    """
+    Whisper bouclait sur les cris et le bruit ("Ah! Ah! Ah!...", "I'm not sure... I'm not sure...").
+    Une suite d'au moins 4 répétitions consécutives est réduite à une seule occurrence si c'est une
+    interjection, et supprimée sinon.
+    """
+    cles = [_cle_mot(m) for m in mots]
+    i = 0
+    sortie: List[str] = []
+    while i < len(mots):
+        boucle = None
+        for n in range(1, 9):
+            unite = cles[i:i + n]
+            if len(unite) < n or not any(unite):
+                continue
+            repetitions = 1
+            while cles[i + repetitions * n:i + (repetitions + 1) * n] == unite:
+                repetitions += 1
+            if repetitions >= 4:
+                boucle = (n, repetitions)
+                break
+        if boucle is None:
+            sortie.append(mots[i])
+            i += 1
+            continue
+        n, repetitions = boucle
+        if n == 1 and _INTERJECTION.match(cles[i]):
+            sortie.append(mots[i])
+        i += n * repetitions
+    return sortie
+
+
+def _nettoyer_transcription(texte: str, duree_sec: Optional[float] = None) -> str:
+    """Retire ce qui n'est pas de la parole (hallucinations, boucles, cris onomatopéiques, comptages)."""
+    t = texte.strip()
+    if not t or _est_hallucination(t) or _MOTIFS_PARASITES.search(t):
+        return ""
+    if re.fullmatch(r"[\d\s.,]+", t) and len(re.findall(r"\d+", t)) >= 3:
+        return ""
+    # Lettres étirées : "AHHHHHHH" -> "AHH"
+    t = re.sub(r"(?i)([^\W\d_])\1{3,}", lambda m: m.group(0)[:2], t)
+    t = " ".join(_supprimer_boucles(t.split()))
+    letters = [c for c in t if c.isalpha()]
+    if not letters or (all(c.isascii() for c in letters) and not re.search(r"[aeiouy]", t, re.IGNORECASE)):
+        return ""  # "Grrr", "Rrrr" : aucun mot à doubler
+    if duree_sec and len(t) / max(duree_sec, 0.5) > 28:
+        return ""  # débit impossible : boucle ou hallucination
+    return t
+
+
 def _normaliser_texte_crie(texte: str) -> str:
     """
     Whisper transcrit souvent les cris en MAJUSCULES ("WORTHY!"), ce qui dégrade fortement
@@ -764,7 +826,9 @@ class TranscripteurTraducteur:
         )
         kept = [seg for seg in segments if seg.text.strip()]
         text = " ".join(seg.text.strip() for seg in kept).strip()
-        if kept:
+        duree = len(audio) / 16000.0 if isinstance(audio, np.ndarray) else None
+        text = _nettoyer_transcription(text, duree)
+        if kept and text:
             weights = [max(seg.end - seg.start, 0.05) for seg in kept]
             avg_logprob = float(np.average([seg.avg_logprob for seg in kept], weights=weights))
             no_speech = float(np.average([seg.no_speech_prob for seg in kept], weights=weights))

@@ -120,17 +120,47 @@ class VoiceManager:
             patch_xtts_transformers_compat()
             from TTS.api import TTS
             patch_xtts_transformers_compat()
-            self.vc_model = TTS(
-                model_name=vc_model_name,
-                progress_bar=False,
-                gpu=self.use_gpu,
-            )
-            print(f"✓ Conversion vocale prête ({vc_model_name}).")
         except Exception as exc:
-            self.vc_model = None
-            print(
-                f"⚠️ Conversion vocale indisponible ({exc}). "
-                "Repli sur la voix synthétique MMS sans clonage."
+            print(f"⚠️ Conversion vocale indisponible ({exc}). Repli sur la voix synthétique MMS sans clonage.")
+            return
+
+        # Sur Colab, les libs cuDNN chargées pour Faster-Whisper peuvent entrer en conflit avec celles de
+        # PyTorch (CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH) : on retente sans cuDNN, puis sur CPU.
+        attempts = [(True, True), (True, False), (False, False)] if self.use_gpu else [(False, True)]
+        last_exc: Exception | None = None
+        for use_gpu, cudnn in attempts:
+            torch.backends.cudnn.enabled = cudnn
+            try:
+                self.vc_model = TTS(model_name=vc_model_name, progress_bar=False, gpu=use_gpu)
+                mode = ("GPU" if use_gpu else "CPU") + ("" if cudnn else " sans cuDNN")
+                print(f"✓ Conversion vocale prête ({vc_model_name}, {mode}).")
+                return
+            except Exception as exc:
+                last_exc = exc
+                print(f"  ⚠️ Conversion vocale : échec ({exc}), nouvel essai...")
+        self.vc_model = None
+        print(
+            f"⚠️ Conversion vocale indisponible ({last_exc}). "
+            "Repli sur la voix synthétique MMS sans clonage."
+        )
+
+    @staticmethod
+    def _is_cudnn_error(exc: Exception) -> bool:
+        return "cudnn" in str(exc).lower()
+
+    def _convert_voice(self, source_wav: Path, reference_wav: str | Path, output_path: Path) -> None:
+        """Conversion FreeVC24 ; en cas d'erreur cuDNN, nouvelle tentative sans cuDNN."""
+        try:
+            self.vc_model.voice_conversion_to_file(
+                source_wav=str(source_wav), target_wav=str(reference_wav), file_path=str(output_path)
+            )
+        except Exception as exc:
+            if not self._is_cudnn_error(exc) or not torch.backends.cudnn.enabled:
+                raise
+            print("  ⚠️ Erreur cuDNN : désactivation de cuDNN pour la conversion vocale.")
+            torch.backends.cudnn.enabled = False
+            self.vc_model.voice_conversion_to_file(
+                source_wav=str(source_wav), target_wav=str(reference_wav), file_path=str(output_path)
             )
 
     def _resolve_reference_wav(
@@ -266,11 +296,7 @@ class VoiceManager:
                     audio_for_vc = audio_np
 
                 sf.write(str(mms_raw_path), audio_for_vc, sampling_rate, subtype="PCM_16")
-                self.vc_model.voice_conversion_to_file(
-                    source_wav=str(mms_raw_path),
-                    target_wav=str(reference_wav),
-                    file_path=str(output_path),
-                )
+                self._convert_voice(mms_raw_path, reference_wav, output_path)
                 if output_path.is_file() and output_path.stat().st_size > 1000:
                     audio_utils.normalize_peak_file(output_path, 0.9)
                     return output_path

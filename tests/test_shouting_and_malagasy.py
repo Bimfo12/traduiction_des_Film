@@ -80,6 +80,23 @@ class ShoutedTextTests(unittest.TestCase):
         self.assertEqual(step3._normaliser_texte_crie("Hello World"), "Hello World")
 
 
+class HallucinationTests(unittest.TestCase):
+    def test_loops_and_noise_are_removed(self):
+        clean = step3._nettoyer_transcription
+        self.assertEqual(clean("Ah! " * 30), "Ah!")
+        self.assertEqual(clean("No! No! No! No!"), "No!")
+        self.assertEqual(clean("I'm not sure what's going on here. " * 8), "")
+        self.assertEqual(clean("the the the the the"), "")
+        self.assertEqual(clean("RRRRRRRRRRRRRRRRRRRR"), "")
+        self.assertEqual(clean("Grrrrrrrr"), "")
+        self.assertEqual(clean("1 2 3 4 5 6 7 8 9 10 11 12 13 14"), "")
+        self.assertEqual(clean("Implementing Regulation (EU) No 182/2011"), "")
+        self.assertEqual(clean("МУЗЫКАЛЬНАЯ ЗАСТАВКА"), "")
+        self.assertEqual(clean("AHHHHHHHHHHHHHH", 2.0), "AHH")
+        self.assertEqual(clean("I choose!", 2.0), "I choose!")
+        self.assertEqual(clean("Every ending is a return to the first breath.", 5.0), "Every ending is a return to the first breath.")
+
+
 class FakeWhisper:
     """Simule Whisper : rien d'intelligible pendant `good_after` appels, puis une phrase."""
 
