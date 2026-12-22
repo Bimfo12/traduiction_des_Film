@@ -45,6 +45,10 @@ output/
 # Modèles pré-entraînés (trop lourds pour Git)
 pretrained_models/
 
+# External Seed-VC checkout and cached weights
+external/seed-vc/
+.seed-vc-env/
+
 # ==============================
 # Secrets & Configuration sensible
 # ==============================

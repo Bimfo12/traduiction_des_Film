@@ -3,6 +3,8 @@ Configuration centrale pour la chaîne de traduction et doublage de film.
 """
 
 from pathlib import Path
+import os
+import sys
 import torch
 
 # Chemins de base du projet
@@ -61,6 +63,9 @@ DIALOGUES_MALGACHE_TXT = "dialogues_malgache.txt"
 WHISPER_MODEL = "medium" if USE_CUDA else "small"
 WHISPER_COMPUTE_TYPE = "float16" if USE_CUDA else "int8"
 WHISPER_BEAM_SIZE = 5
+# Reject weak speech detections so silence and background beds do not become dialogue.
+WHISPER_NO_SPEECH_THRESHOLD = 0.5
+WHISPER_VAD_THRESHOLD = 0.5
 
 # Robustesse aux voix criées / saturées : Whisper écarte volontiers ces extraits
 # (no_speech_threshold / log_prob_threshold) ou renvoie du bruit. On désactive ces
@@ -96,6 +101,8 @@ TRANSLATION_MATCH_LENGTH = True
 TRANSLATION_LENGTH_TOLERANCE = 0.15  # Tolérance cible (±15 % par rapport au texte original)
 TRANSLATION_NUM_BEAMS = 6
 TRANSLATION_LENGTH_QUALITY_WEIGHT = 0.35
+# Longueur attendue de la traduction par rapport au texte source (le malgache est plus long que le français).
+TRANSLATION_LENGTH_RATIO = {"mg": 1.4}
 
 # ---------------------------------------------------------------------------
 # Étape 4 : Synthèse vocale & Clonage de Voix (Multilingue)
@@ -115,9 +122,18 @@ MMS_NOISE_SCALE_DURATION = 0.6
 MMS_SPEAKING_RATE = 1.0
 MMS_SENTENCE_PAUSE_SECONDS = 0.18  # pause insérée à la place de la ponctuation (ignorée par MMS)
 MMS_MAX_CHARS_PER_CHUNK = 160      # VITS se dégrade sur les très longues phrases
-# Conversion vocale (Option 1) : transfère la voix de référence de l'acteur sur
-# l'audio généré par MMS-TTS (ex: Malgache avec facebook/mms-tts-mlg + FreeVC24).
+# Conversion vocale : transfère la voix de référence de l'acteur sur l'audio MMS.
 MMS_ENABLE_VOICE_CONVERSION = True
+# Seed-VC runs in an isolated Python environment so its dependencies cannot
+# replace the Torch/Transformers versions used by MMS and the rest of this app.
+MMS_VOICE_CONVERSION_ENGINE = "seed_vc"
+SEED_VC_REPO_DIR = Path(
+    os.environ.get("SEED_VC_REPO_DIR", BASE_DIR / "external" / "seed-vc")
+).expanduser().resolve()
+SEED_VC_PYTHON = os.environ.get("SEED_VC_PYTHON", sys.executable)
+SEED_VC_DIFFUSION_STEPS = 30
+SEED_VC_INFERENCE_CFG_RATE = 0.7
+SEED_VC_FP16 = USE_CUDA
 VOICE_CONVERSION_MODEL_NAME = "voice_conversion_models/multilingual/vctk/freevc24"
 TTS_SAMPLE_RATE = 24000
 # Paramètres de génération XTTS (stabilité / absence d'hallucination)
@@ -512,13 +528,19 @@ def resolve_tts_engine_for_language(requested_engine: str | None, target_lang: s
     return req
 
 
+def get_voice_conversion_label() -> str:
+    """Returns the configured voice converter label for logs and language menus."""
+    engine = str(globals().get("MMS_VOICE_CONVERSION_ENGINE", "freevc")).lower()
+    return {"seed_vc": "Seed-VC", "freevc": "FreeVC24"}.get(engine, engine.upper())
+
+
 def format_supported_languages_table() -> str:
     """Retourne une liste formatée des langues supportées pour l'affichage CLI/menu."""
     lines = []
     for code, info in SUPPORTED_LANGUAGES.items():
         if code == "mg":
             tts_label = (
-                "facebook/mms-tts-mlg + FreeVC24 (clonage vocal)"
+                f"facebook/mms-tts-mlg + {get_voice_conversion_label()} (clonage vocal)"
                 if MMS_ENABLE_VOICE_CONVERSION
                 else "facebook/mms-tts-mlg"
             )

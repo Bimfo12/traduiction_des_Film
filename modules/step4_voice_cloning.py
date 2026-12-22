@@ -6,6 +6,7 @@ Prend en charge :
 - Google Text-to-Speech (gTTS) en secours ou si explicitement sélectionné
 """
 
+import atexit
 import json
 import os
 import re
@@ -32,6 +33,127 @@ from modules import audio_utils, malagasy_text
 
 # Patch de sécurité pour torchaudio.load afin d'éviter l'erreur libnvrtc.so.13 / torchcodec
 install_torchaudio_patch()
+
+
+class SeedVCWorker:
+    """Keeps Seed-VC loaded in its own interpreter and converts many dialogue clips."""
+
+    def __init__(self) -> None:
+        default_repo_dir = (Path(config.BASE_DIR) / "external" / "seed-vc").resolve()
+        self.repo_dir = Path(
+            os.environ.get("SEED_VC_REPO_DIR") or config.SEED_VC_REPO_DIR
+        ).expanduser().resolve()
+        configured_python = str(
+            os.environ.get("SEED_VC_PYTHON") or config.SEED_VC_PYTHON
+        )
+        resolved_python = shutil.which(configured_python) or configured_python
+
+        # Auto-provision Seed-VC on Colab if the notebook cell or CLI didn't run setup yet.
+        is_colab = Path("/content").is_dir() or str(config.BASE_DIR).startswith("/content")
+        needs_repo = not (self.repo_dir / "inference.py").is_file()
+        needs_env = (
+            not os.environ.get("SEED_VC_PYTHON")
+            and Path(resolved_python).resolve() == Path(sys.executable).resolve()
+        )
+        if is_colab and self.repo_dir == default_repo_dir and (needs_repo or needs_env):
+            import importlib
+            import seed_vc_setup
+
+            importlib.reload(seed_vc_setup)
+            settings = seed_vc_setup.ensure_seed_vc_environment(config.BASE_DIR)
+            self.repo_dir = Path(settings["SEED_VC_REPO_DIR"]).expanduser().resolve()
+            configured_python = settings["SEED_VC_PYTHON"]
+
+        if not (self.repo_dir / "inference.py").is_file():
+            raise FileNotFoundError(
+                "Seed-VC introuvable. Clone son dépôt dans "
+                f"{self.repo_dir} ou configure SEED_VC_REPO_DIR."
+            )
+
+        self.python = shutil.which(configured_python) or configured_python
+        if not Path(self.python).is_file():
+            raise FileNotFoundError(
+                f"Interpréteur Seed-VC introuvable : {self.python}. "
+                "Configure SEED_VC_PYTHON avec le Python de son environnement."
+            )
+
+        worker_script = Path(__file__).with_name("seed_vc_worker.py").resolve()
+        self.process = subprocess.Popen(
+            [self.python, str(worker_script), "--repo", str(self.repo_dir)],
+            cwd=self.repo_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        if self.process.stdout is None:
+            self.process.terminate()
+            raise RuntimeError("Impossible de lire le canal de démarrage Seed-VC.")
+        ready_line = self.process.stdout.readline()
+        if not ready_line:
+            self.process.wait()
+            raise RuntimeError(
+                "Seed-VC n'a pas pu démarrer. Vérifie ses dépendances dans "
+                f"l'environnement {self.python}."
+            )
+        try:
+            ready = json.loads(ready_line)
+        except json.JSONDecodeError as exc:
+            self.close()
+            raise RuntimeError(f"Réponse de démarrage Seed-VC invalide : {ready_line!r}") from exc
+        if not ready.get("ready"):
+            self.close()
+            raise RuntimeError(f"Réponse de démarrage Seed-VC inattendue : {ready!r}")
+        atexit.register(self.close)
+
+    def convert(
+        self,
+        source_path: Path,
+        reference_path: str | Path,
+        output_path: Path,
+    ) -> Path:
+        if self.process.poll() is not None or self.process.stdin is None or self.process.stdout is None:
+            raise RuntimeError("Le processus Seed-VC s'est arrêté avant la conversion.")
+
+        request = {
+            "command": "convert",
+            "source": str(source_path.resolve()),
+            "target": str(Path(reference_path).resolve()),
+            "destination": str(output_path.resolve()),
+            "diffusion_steps": int(config.SEED_VC_DIFFUSION_STEPS),
+            "inference_cfg_rate": float(config.SEED_VC_INFERENCE_CFG_RATE),
+            "fp16": bool(config.SEED_VC_FP16),
+        }
+        self.process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+        self.process.stdin.flush()
+        response_line = self.process.stdout.readline()
+        if not response_line:
+            raise RuntimeError("Seed-VC s'est arrêté sans retourner de résultat.")
+
+        response = json.loads(response_line)
+        if not response.get("ok"):
+            raise RuntimeError(f"Échec Seed-VC : {response.get('error', 'erreur inconnue')}")
+
+        converted_path = Path(response["destination"])
+        if not converted_path.is_file() or converted_path.stat().st_size <= 1000:
+            raise RuntimeError("Seed-VC a retourné un fichier audio vide ou incomplet.")
+        return converted_path
+
+    def close(self) -> None:
+        process = getattr(self, "process", None)
+        if process is None or process.poll() is not None:
+            return
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 class VoiceManager:
@@ -62,6 +184,10 @@ class VoiceManager:
         self.cloneur = None
         self.xtts = None
         self.vc_model = None
+        self.seed_vc_worker = None
+        self.mms_vc_engine = str(
+            getattr(config, "MMS_VOICE_CONVERSION_ENGINE", "freevc")
+        ).strip().lower()
         self._mms_models: Dict[str, tuple] = {}
 
         if self.target_lang == "mg" and requested_engine in ("xtts", "gtts"):
@@ -73,7 +199,16 @@ class VoiceManager:
                 raise RuntimeError(f"Aucun modèle MMS-TTS trouvé pour la langue '{self.target_lang}'.")
             self._load_mms_model(mms_model_id)
             if getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True):
-                self._load_vc_model()
+                if self.mms_vc_engine == "seed_vc":
+                    print("Chargement du convertisseur vocal Seed-VC dans son environnement isolé...")
+                    self.seed_vc_worker = SeedVCWorker()
+                    print("✓ Processus Seed-VC prêt (modèles chargés à la première conversion).")
+                elif self.mms_vc_engine == "freevc":
+                    self._load_vc_model()
+                else:
+                    raise ValueError(
+                        "MMS_VOICE_CONVERSION_ENGINE doit valoir 'seed_vc' ou 'freevc'."
+                    )
         elif self.engine == "xtts":
             print("Chargement du moteur de clonage vocal XTTS v2...")
             try:
@@ -281,13 +416,12 @@ class VoiceManager:
         if peak > 1e-6:
             audio_np = audio_np * (0.9 / peak)
 
-        # Si un modèle de conversion vocale et une référence d'acteur sont disponibles,
-        # on génère d'abord l'audio MMS temporaire puis on transfère le timbre de l'acteur.
+        # MMS supplies Malagasy pronunciation; voice conversion only transfers the actor timbre.
         has_ref = bool(reference_wav and os.path.isfile(str(reference_wav)))
-        if self.vc_model is not None and has_ref:
+        if (self.vc_model is not None or self.seed_vc_worker is not None) and has_ref:
             mms_raw_path = output_path.with_name(output_path.stem + "_mms_raw.wav")
             try:
-                # Ajoute une petite marge si l'extrait MMS est très court (< 0.5 s) pour stabiliser FreeVC24
+                # Short source clips need a little padding for stable voice conversion.
                 min_samples = int(0.5 * sampling_rate)
                 if audio_np.shape[0] < min_samples:
                     pad_each = (min_samples - audio_np.shape[0]) // 2 + int(0.05 * sampling_rate)
@@ -296,17 +430,41 @@ class VoiceManager:
                     audio_for_vc = audio_np
 
                 sf.write(str(mms_raw_path), audio_for_vc, sampling_rate, subtype="PCM_16")
-                self._convert_voice(mms_raw_path, reference_wav, output_path)
+                if self.seed_vc_worker is not None:
+                    self.seed_vc_worker.convert(
+                        source_path=mms_raw_path,
+                        reference_path=reference_wav,
+                        output_path=output_path,
+                    )
+                else:
+                    self._convert_voice(mms_raw_path, reference_wav, output_path)
                 if output_path.is_file() and output_path.stat().st_size > 1000:
-                    audio_utils.normalize_peak_file(output_path, 0.9)
+                    source_duration = audio_np.shape[0] / sampling_rate
+                    converted_duration = get_media_duration(output_path)
+                    duration_tolerance = max(0.12, source_duration * 0.05)
+                    if converted_duration < source_duration - duration_tolerance:
+                        print(
+                            f"  ⚠️ {self.mms_vc_engine.upper()} a raccourci la réplique "
+                            f"({converted_duration:.2f}s au lieu de {source_duration:.2f}s). "
+                            "Conservation de la synthèse MMS complète pour ne pas couper la phrase."
+                        )
+                        sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
+                    else:
+                        audio_utils.normalize_peak_file(output_path, 0.9)
                     return output_path
-                raise RuntimeError("Fichier de sortie FreeVC24 vide ou trop petit.")
+                raise RuntimeError(f"Fichier de sortie {self.mms_vc_engine.upper()} vide ou trop petit.")
             except Exception as exc:
-                print(f"  ⚠️ Conversion vocale FreeVC24 en échec ({exc}), conservation de la voix MMS brute.")
+                print(
+                    f"  ⚠️ Conversion vocale {self.mms_vc_engine.upper()} en échec ({exc}), "
+                    "conservation de la voix MMS brute."
+                )
                 sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
                 return output_path
             finally:
                 mms_raw_path.unlink(missing_ok=True)
+
+        if getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True) and not has_ref:
+            print(f"  ⚠️ Référence vocale absente pour {output_path.stem}; MMS sera utilisé sans clonage.")
 
         sf.write(str(output_path), audio_np, sampling_rate, subtype="PCM_16")
         return output_path
@@ -746,7 +904,11 @@ def generer_doublage(
     print("=" * 60)
     print(f"🎙️ ÉTAPE 4 : SYNTHÈSE VOCALE & ASSEMBLAGE ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
-    vc_suffix = " + FreeVC24 (clonage vocal)" if (effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)) else ""
+    vc_suffix = (
+        f" + {config.get_voice_conversion_label()} (clonage vocal)"
+        if effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)
+        else ""
+    )
     print(f"Langue cible : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
     print(f"Moteur TTS   : {effective_engine.upper()}" + (f" ({config.get_mms_model_for_language(resolved_target)}{vc_suffix})" if effective_engine == "mms" else ""))
     print(f"Nombre de répliques à doubler : {len(dialogues)}")
@@ -1088,7 +1250,11 @@ def generer_doublage_par_segments(
     print(f"🎙️ ÉTAPE 4 : DOUBLAGE SEGMENT PAR SEGMENT ({lang_info['flag']} {lang_info['name'].upper()})")
     print("=" * 60)
     print(f"Langue cible      : {lang_info['flag']} {lang_info['name']} ({resolved_target})")
-    vc_suffix = " + FreeVC24 (clonage vocal)" if (effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)) else ""
+    vc_suffix = (
+        f" + {config.get_voice_conversion_label()} (clonage vocal)"
+        if effective_engine == "mms" and getattr(config, "MMS_ENABLE_VOICE_CONVERSION", True)
+        else ""
+    )
     print(
         f"Moteur TTS        : {effective_engine.upper()}"
         + (f" ({config.get_mms_model_for_language(resolved_target)}{vc_suffix})" if effective_engine == "mms" else "")
