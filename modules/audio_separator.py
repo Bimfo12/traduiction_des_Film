@@ -6,14 +6,31 @@ Basé exactement sur la logique de main_via_gpt.py.
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Tuple
+from typing import List, Tuple
+
+import numpy as np
+import soundfile as sf
 
 # Permet l'import direct de config quel que soit le dossier d'exécution
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
+
+# Demucs charge tout le fichier en RAM puis garde plusieurs copies (shifts, modèles du bag
+# htdemucs_ft, stems). Sur un film entier, Colab (~12 Go de RAM) tue le processus (SIGKILL).
+# On traite donc des tranches successives, chacune dans un sous-processus qui libère sa
+# mémoire, avec les mêmes paramètres de qualité (shifts/overlap) que sur le fichier complet.
+DEMUCS_CHUNK_SECONDS_STEPS = (600.0, 300.0, 120.0)
+DEMUCS_CHUNK_OVERLAP_SECONDS = 5.0
+DEMUCS_STEMS = ("vocals", "no_vocals")
+
+
+class _DemucsKilledError(RuntimeError):
+    """Demucs a été tué par l'OS (SIGKILL), typiquement par manque de RAM."""
 
 
 def get_audio_duration(audio_file: str | Path) -> float:
@@ -34,6 +51,138 @@ def get_audio_duration(audio_file: str | Path) -> float:
         return float(probe.stdout.strip())
     except (ValueError, TypeError):
         return 0.0
+
+
+def _planifier_tranches(total_frames: int, chunk_frames: int, overlap_frames: int) -> List[Tuple[int, int]]:
+    """Retourne les (début, fin) des tranches ; chaque tranche déborde de `overlap_frames` sur la suivante."""
+    starts = list(range(0, total_frames, chunk_frames))
+    # Une dernière tranche trop courte ne pourrait pas porter deux raccords : on la fusionne.
+    if len(starts) > 1 and total_frames - starts[-1] < 3 * overlap_frames:
+        starts.pop()
+    ranges = []
+    for i, start in enumerate(starts):
+        end = starts[i + 1] + overlap_frames if i + 1 < len(starts) else total_frames
+        ranges.append((start, end))
+    return ranges
+
+
+def _lancer_demucs(
+    python_cmd: str, audio_file: Path, out_dir: Path, model_name: str, device: str
+) -> Path:
+    """Exécute Demucs sur un fichier et retourne le dossier contenant les stems."""
+    # --clip-mode none + --float32 : pas de renormalisation propre à chaque tranche, sinon le
+    # gain varierait d'une tranche à l'autre. La renormalisation anti-clipping est appliquée
+    # une seule fois sur la piste complète (voir _finaliser_piste).
+    cmd = [
+        python_cmd, "-m", "demucs.separate",
+        "--two-stems=vocals",
+        "-n", model_name,
+        "-d", device,
+        "--shifts", "2",
+        "--overlap", "0.25",
+        "--clip-mode", "none",
+        "--float32",
+        "-o", str(out_dir),
+        str(audio_file),
+    ]
+    result = subprocess.run(cmd)
+    if result.returncode == -signal.SIGKILL:
+        raise _DemucsKilledError("Demucs a été tué par le système (SIGKILL, manque de RAM).")
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, cmd)
+    stems_dir = out_dir / model_name / audio_file.stem
+    for stem in DEMUCS_STEMS:
+        if not (stems_dir / f"{stem}.wav").exists():
+            raise FileNotFoundError(f"Demucs n'a pas produit {stem}.wav dans {stems_dir}")
+    return stems_dir
+
+
+def _raccorder_tranches(chunk_files: List[Path], overlap_seconds: float, dest_float: Path) -> float:
+    """
+    Concatène les tranches d'un stem avec un fondu enchaîné sur la zone de recouvrement
+    (les bords d'une tranche sont moins fiables : Demucs n'y a pas de contexte).
+    Retourne le pic absolu de la piste assemblée.
+    """
+    info = sf.info(str(chunk_files[0]))
+    overlap = int(round(overlap_seconds * info.samplerate))
+    fade = np.linspace(0.0, 1.0, overlap, dtype=np.float32)[:, None]
+    peak = 0.0
+    carry = None
+    last = len(chunk_files) - 1
+
+    with sf.SoundFile(str(dest_float), "w", samplerate=info.samplerate,
+                      channels=info.channels, subtype="FLOAT") as out:
+        def write(block: np.ndarray) -> None:
+            nonlocal peak
+            if block.size:
+                peak = max(peak, float(np.abs(block).max()))
+                out.write(block)
+
+        for i, chunk_file in enumerate(chunk_files):
+            data, _ = sf.read(str(chunk_file), dtype="float32", always_2d=True)
+            begin = 0
+            if carry is not None:
+                write(carry * (1.0 - fade) + data[:overlap] * fade)
+                begin = overlap
+            if i < last:
+                write(data[begin:-overlap])
+                carry = data[-overlap:].copy()
+            else:
+                write(data[begin:])
+    return peak
+
+
+def _finaliser_piste(src_float: Path, dest: Path, peak: float) -> None:
+    """Écrit la piste en PCM 16 bits, avec la même règle anti-clipping que Demucs ('rescale')."""
+    scale = 1.0 / max(1.01 * peak, 1.0)
+    with sf.SoundFile(str(src_float)) as src, sf.SoundFile(
+        str(dest), "w", samplerate=src.samplerate, channels=src.channels, subtype="PCM_16"
+    ) as dst:
+        for block in src.blocks(blocksize=src.samplerate * 30, dtype="float32", always_2d=True):
+            dst.write(block * scale)
+
+
+def _separer_par_tranches(
+    audio_path: Path,
+    target_vocals: Path,
+    target_instrumental: Path,
+    model_name: str,
+    device: str,
+    python_cmd: str,
+    chunk_seconds: float,
+) -> None:
+    info = sf.info(str(audio_path))
+    ranges = _planifier_tranches(
+        info.frames,
+        int(chunk_seconds * info.samplerate),
+        int(DEMUCS_CHUNK_OVERLAP_SECONDS * info.samplerate),
+    )
+    print(f"✂️ Tranches de {chunk_seconds:.0f}s : {len(ranges)} tranche(s) à séparer")
+
+    with tempfile.TemporaryDirectory(dir=str(target_vocals.parent), prefix=".demucs_tmp_") as tmp_name:
+        tmp = Path(tmp_name)
+        stem_chunks = {stem: [] for stem in DEMUCS_STEMS}
+
+        for idx, (start, end) in enumerate(ranges, start=1):
+            print(f"🎵 Tranche {idx}/{len(ranges)}...")
+            if len(ranges) == 1:
+                chunk_file = audio_path
+            else:
+                chunk_file = tmp / f"chunk_{idx:04d}.wav"
+                data, _ = sf.read(str(audio_path), start=start, stop=end, dtype="float32", always_2d=True)
+                sf.write(str(chunk_file), data, info.samplerate, subtype="FLOAT")
+                del data
+            stems_dir = _lancer_demucs(python_cmd, chunk_file, tmp / "out", model_name, device)
+            for stem in DEMUCS_STEMS:
+                stem_chunks[stem].append(stems_dir / f"{stem}.wav")
+            if chunk_file != audio_path:
+                chunk_file.unlink()
+
+        for stem, target in (("vocals", target_vocals), ("no_vocals", target_instrumental)):
+            assembled = tmp / f"{stem}_full.wav"
+            peak = _raccorder_tranches(stem_chunks[stem], DEMUCS_CHUNK_OVERLAP_SECONDS, assembled)
+            _finaliser_piste(assembled, target, peak)
+            assembled.unlink()
 
 
 def separer_voix_musique(
@@ -87,32 +236,25 @@ def separer_voix_musique(
     venv_python = config.BASE_DIR / "venv" / "bin" / "python"
     python_cmd = str(venv_python) if venv_python.exists() else sys.executable
 
-    demucs_cmd = [
-        python_cmd,
-        "-m", "demucs.separate",
-        "--two-stems=vocals",
-        "-n", model_name,
-        "-d", device,
-        "--shifts", "2",
-        "--overlap", "0.25",
-        "-o", str(output_dir),
-        str(audio_path)
-    ]
-
-    subprocess.run(demucs_cmd, check=True)
-
-    base_name = audio_path.stem
-    # Demucs écrit par défaut dans output_dir / model_name / base_name /
-    demucs_out_dir = output_dir / model_name / base_name
-    src_vocals = demucs_out_dir / "vocals.wav"
-    src_instrumental = demucs_out_dir / "no_vocals.wav"
-
-    if not src_vocals.exists() or not src_instrumental.exists():
-        raise FileNotFoundError(f"Demucs n'a pas produit les fichiers attendus dans {demucs_out_dir}")
-
-    # Déplacer ou copier vers target_vocals et target_instrumental
-    shutil.copy2(src_vocals, target_vocals)
-    shutil.copy2(src_instrumental, target_instrumental)
+    last_error: Exception | None = None
+    for chunk_seconds in DEMUCS_CHUNK_SECONDS_STEPS:
+        try:
+            _separer_par_tranches(
+                audio_path, target_vocals, target_instrumental,
+                model_name, device, python_cmd, chunk_seconds,
+            )
+            last_error = None
+            break
+        except _DemucsKilledError as e:
+            # SIGKILL = manque de RAM : on réessaie avec des tranches plus courtes.
+            last_error = e
+            print(f"⚠️ {e} Nouvelle tentative avec des tranches plus courtes...")
+    if last_error is not None:
+        raise RuntimeError(
+            "Demucs est tué par manque de mémoire même avec des tranches de "
+            f"{DEMUCS_CHUNK_SECONDS_STEPS[-1]:.0f}s. Redémarrez le runtime Colab pour libérer la RAM "
+            "(les autres modèles chargés l'occupent), puis relancez."
+        ) from last_error
 
     # Écrire le marqueur pour indiquer le modèle utilisé
     marker.write_text(model_name, encoding="utf-8")

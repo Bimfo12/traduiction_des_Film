@@ -174,20 +174,18 @@ class FilmTranslationPipeline:
         # ----------------------------------------------------
         # Étape 1b : Séparation Voix et Musique de fond (Demucs)
         # ----------------------------------------------------
+        # Demucs est indispensable : toute erreur interrompt le pipeline (pas de repli
+        # sur l'audio complet, la diarisation et le clonage exigent la voix isolée).
         audio_for_diarization = self.extracted_audio
         if self.preserve_music:
             if not self.vocals_audio.exists() or not self.instrumental_audio.exists():
                 print("\n>>> SÉPARATION VOIX / MUSIQUE DE FOND (Demucs)...")
-                try:
-                    separer_voix_musique(
-                        audio_path=self.extracted_audio,
-                        output_dir=self.work_dir,
-                        device=self.device
-                    )
-                except Exception as e:
-                    print(f"⚠️ Erreur lors de la séparation Demucs ({e}). Poursuite sur l'audio complet.")
-            if self.vocals_audio.exists():
-                audio_for_diarization = self.vocals_audio
+                separer_voix_musique(
+                    audio_path=self.extracted_audio,
+                    output_dir=self.work_dir,
+                    device=self.device
+                )
+            audio_for_diarization = self.vocals_audio
 
         # ----------------------------------------------------
         # Étape 2 : Diarisation & Voix de Référence
