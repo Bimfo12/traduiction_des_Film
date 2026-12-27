@@ -12,6 +12,7 @@ Enchaîne les étapes :
 """
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -30,6 +31,8 @@ from modules import (
     fusionner_video_audio,
     concatener_segments_video,
 )
+from modules.segment_sync import probe_video_info
+from modules.subtitles import decouper_selon_vtt, lire_vtt
 
 
 class FilmTranslationPipeline:
@@ -104,6 +107,7 @@ class FilmTranslationPipeline:
         self.assembled_manifest = self.work_dir / "assembled_manifest.json"
         self.french_voices_only = self.work_dir / f"voices_{self.target_lang}.wav"
         self.dubbed_audio = self.work_dir / f"film_{self.target_lang}.wav"
+        self.subtitle_state = self.work_dir / "subtitle_source.json"
 
     def get_cached_target_language(self) -> str | None:
         """Retourne la langue cible stockée dans dialogues_traduits.json si disponible."""
@@ -135,6 +139,33 @@ class FilmTranslationPipeline:
 
     def run_all(self, start_step: int = 1) -> Path:
         start_time = time.time()
+        subtitle_path = self.video_path.with_suffix(".vtt")
+        cues = None
+        source_state = {"subtitle": None}
+        if subtitle_path.is_file():
+            if self.source_lang == "auto":
+                raise ValueError(
+                    f"Sous-titres détectés : {subtitle_path}. "
+                    "Indiquez leur langue avec --source-lang (par exemple --source-lang en)."
+                )
+            cues = lire_vtt(subtitle_path)
+            source_state = {
+                "subtitle": str(subtitle_path),
+                "sha256": hashlib.sha256(subtitle_path.read_bytes()).hexdigest(),
+                "source_lang": self.source_lang,
+            }
+        previous_state = {"subtitle": None}
+        if self.subtitle_state.is_file():
+            with self.subtitle_state.open(encoding="utf-8") as f:
+                previous_state = json.load(f)
+        source_changed = source_state != previous_state
+        rebuild_segments = (
+            start_step <= 2 or not self.segments_json.exists()
+            or not self.speakers_json.exists() or source_changed
+        )
+        if rebuild_segments:
+            with self.subtitle_state.open("w", encoding="utf-8") as f:
+                json.dump({"pending": True}, f)
         print("\n" + "=" * 80)
         print("🚀 DÉMARRAGE DU PIPELINE MULTILINGUE DE TRADUCTION ET DOUBLAGE DE FILM")
         print("=" * 80)
@@ -146,6 +177,7 @@ class FilmTranslationPipeline:
                 tts_desc = f"MMS ({mms_model})"
 
         print(f"🎬 Vidéo source         : {self.video_path}")
+        print(f"📝 Sous-titres          : {subtitle_path if cues is not None else 'absents (transcription normale)'}")
         print(f"📁 Dossier de travail   : {self.work_dir}")
         print(f"🎯 Vidéo de sortie      : {self.output_video_path}")
         print(f"🌍 Langue source        : {self.source_lang}")
@@ -192,7 +224,7 @@ class FilmTranslationPipeline:
         # ----------------------------------------------------
         # Étape 2 : Diarisation & Voix de Référence
         # ----------------------------------------------------
-        if start_step <= 2 or not self.segments_json.exists():
+        if rebuild_segments:
             print("\n>>> LANCEMENT ÉTAPE 2/5...")
             segments_data, speaker_references = separer_acteurs(
                 audio_path=audio_for_diarization,
@@ -200,6 +232,13 @@ class FilmTranslationPipeline:
                 device=self.device,
                 number_of_speakers=self.num_speakers
             )
+            if cues is not None:
+                segments_data = decouper_selon_vtt(
+                    cues, segments_data, audio_for_diarization, self.work_dir,
+                    probe_video_info(self.video_path)["duration"],
+                )
+                with self.segments_json.open("w", encoding="utf-8") as f:
+                    json.dump(segments_data, f, ensure_ascii=False, indent=2)
         else:
             print(f"\n⏩ Étape 2 ignorée (fichiers existants dans {self.work_dir})")
             with open(self.segments_json, "r", encoding="utf-8") as f:
@@ -211,7 +250,7 @@ class FilmTranslationPipeline:
         # Étape 2b : Fractionnement Vidéo (image) & Musique par segment
         # ----------------------------------------------------
         if sync_mode == "stretch_media":
-            if start_step <= 2 or not self.timeline_manifest.exists():
+            if rebuild_segments or not self.timeline_manifest.exists():
                 print("\n>>> FRACTIONNEMENT VIDÉO & MUSIQUE PAR SEGMENT...")
                 instr_source = self.instrumental_audio if (self.preserve_music and self.instrumental_audio.exists()) else None
                 fractionner_video_et_musique(
@@ -219,7 +258,7 @@ class FilmTranslationPipeline:
                     segments_data=segments_data,
                     output_dir=self.work_dir,
                     instrumental_audio_path=instr_source,
-                    force=(start_step <= 2),
+                    force=rebuild_segments,
                 )
             else:
                 print(f"\n⏩ Fractionnement vidéo/musique ignoré (manifeste existant: {self.timeline_manifest})")
@@ -235,7 +274,7 @@ class FilmTranslationPipeline:
                 "recalcul de la traduction et du doublage."
             )
 
-        need_step3 = start_step <= 3 or not self.dialogues_json.exists() or lang_mismatch
+        need_step3 = rebuild_segments or start_step <= 3 or not self.dialogues_json.exists() or lang_mismatch
         if need_step3:
             print("\n>>> LANCEMENT ÉTAPE 3/5...")
             dialogues = transcrire_et_traduire(
@@ -319,6 +358,8 @@ class FilmTranslationPipeline:
                 output_path=self.output_video_path
             )
 
+        with self.subtitle_state.open("w", encoding="utf-8") as f:
+            json.dump(source_state, f, ensure_ascii=False, indent=2)
         total_time = time.time() - start_time
         print("\n" + "=" * 80)
         print("🏆 PIPELINE TERMINÉ AVEC SUCCÈS !")

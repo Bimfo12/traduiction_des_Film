@@ -512,6 +512,7 @@ def generer_fichier_texte_traduction(
     dialogues: List[Dict],
     txt_path: Path,
     target_lang: str = "mg",
+    source_lang: Optional[str] = None,
 ) -> Path:
     """
     Génère un fichier texte propre et lisible pour la traduction manuelle vers `target_lang`.
@@ -521,6 +522,7 @@ def generer_fichier_texte_traduction(
     txt_path.parent.mkdir(parents=True, exist_ok=True)
     lang_info = config.get_language_info(target_lang)
     tag = "MG" if lang_info["code"] == "mg" else lang_info["code"].upper()
+    source_arg = f" --source-lang {source_lang}" if source_lang else ""
 
     lignes = [
         "# ==============================================================================",
@@ -531,7 +533,7 @@ def generer_fichier_texte_traduction(
         "# 2. Vous pouvez écouter l'audio original dans le dossier 'segments/' de votre workspace.",
         "# 3. Ne modifiez pas les lignes d'en-tête [REPLIQUE ...] ni 'ORIGINAL:'.",
         "# 4. Une fois terminé, enregistrez ce fichier et lancez la commande suivante :",
-        "#      python pipeline.py <nom_video> --step 4",
+        f"#      python pipeline.py <nom_video> --step 4{source_arg}",
         "# ==============================================================================\n",
     ]
 
@@ -726,6 +728,7 @@ class TranscripteurTraducteur:
         translation_engine: str = getattr(config, "TRANSLATION_ENGINE", "auto"),
         multilingual_model_name: str = getattr(config, "MULTILINGUAL_TRANSLATION_MODEL", "facebook/nllb-200-distilled-600M"),
         manual_mode: Optional[bool] = None,
+        load_whisper: bool = True,
     ):
         self.whisper_model_size = whisper_model_size
         self.device = device
@@ -747,19 +750,21 @@ class TranscripteurTraducteur:
 
         whisper_device = device
         whisper_compute = compute_type
-        if whisper_device == "cuda" and not _preparer_cuda12_pour_whisper():
+        if load_whisper and whisper_device == "cuda" and not _preparer_cuda12_pour_whisper():
             print("⚠️ libcublas.so.12 indisponible pour Faster-Whisper, bascule Whisper sur CPU (int8).")
             whisper_device = "cpu"
             whisper_compute = "int8"
 
         self.whisper_device = whisper_device
-        print(f"Chargement du modèle de transcription Faster-Whisper ({whisper_device})...")
-        self.whisper = WhisperModel(
-            whisper_model_size,
-            device=whisper_device,
-            compute_type=whisper_compute
-        )
-        print("✓ Faster-Whisper chargé avec succès.")
+        self.whisper = None
+        if load_whisper:
+            print(f"Chargement du modèle de transcription Faster-Whisper ({whisper_device})...")
+            self.whisper = WhisperModel(
+                whisper_model_size,
+                device=whisper_device,
+                compute_type=whisper_compute
+            )
+            print("✓ Faster-Whisper chargé avec succès.")
 
         self.translator = None
         self.tokenizer = None
@@ -810,6 +815,8 @@ class TranscripteurTraducteur:
 
     def _lancer_whisper(self, audio, language: Optional[str]) -> Dict:
         """Transcrit un signal (chemin ou tableau 16 kHz) et retourne texte + indicateurs de confiance."""
+        if self.whisper is None:
+            raise RuntimeError("Le modèle Whisper n'a pas été chargé.")
         segments, info = self.whisper.transcribe(
             audio,
             language=language,
@@ -1069,6 +1076,12 @@ def transcrire_et_traduire(
     lang_info = config.get_language_info(target_lang)
     lang_tag = target_lang.upper()
     manual_mode = getattr(config, "MANUAL_TRANSLATION", False) if manual_mode is None else bool(manual_mode)
+    subtitle_segments = [bool(seg.get("original_text")) for seg in segments_data]
+    use_subtitles = bool(subtitle_segments) and all(subtitle_segments)
+    if any(subtitle_segments) and not use_subtitles:
+        raise ValueError("Les segments doivent tous provenir des sous-titres ou tous être transcrits.")
+    if use_subtitles and (not source_lang or source_lang.lower() == "auto"):
+        raise ValueError("Indiquez la langue des sous-titres avec --source-lang (par exemple --source-lang en).")
 
     json_path = output_dir / "dialogues_traduits.json"
     if target_lang == "mg":
@@ -1093,18 +1106,26 @@ def transcrire_et_traduire(
     print(f"Segments à traiter     : {len(segments_data)}")
 
     # Vérifier s'il existe déjà un travail en cours uniquement en mode manuel
-    existing_manual_texts: Dict[int, str] = {}
+    existing_manual_texts: Dict[int, Tuple[str, str]] = {}
     if manual_mode and txt_path.is_file():
         try:
             prev_dialogues, _, _ = synchroniser_dialogues_depuis_txt(txt_path, target_lang=target_lang)
             for d in prev_dialogues:
                 val = d.get("target_text") or d.get("malgache_text")
                 if val:
-                    existing_manual_texts[d["index"]] = val
+                    existing_manual_texts[d["index"]] = (val, d.get("original_text", ""))
             if existing_manual_texts:
                 print(f"✨ {len(existing_manual_texts)} traduction(s) préexistante(s) conservée(s).")
         except Exception as e:
             print(f"⚠️ Note sur fichier texte existant : {e}")
+
+    if manual_mode and use_subtitles:
+        current_texts = {seg["index"]: seg["original_text"] for seg in segments_data}
+        if any(current_texts.get(idx) != original for idx, (_, original) in existing_manual_texts.items()):
+            raise ValueError(
+                f"Les sous-titres ont changé : déplacez ou sauvegardez {txt_path} "
+                "avant de régénérer les traductions manuelles."
+            )
 
     trans_engine = TranscripteurTraducteur(
         whisper_model_size=whisper_model_size,
@@ -1113,6 +1134,7 @@ def transcrire_et_traduire(
         target_lang=target_lang,
         translation_engine=translation_engine,
         manual_mode=manual_mode,
+        load_whisper=not use_subtitles,
     )
 
     texts_dir = output_dir / "texts"
@@ -1137,13 +1159,15 @@ def transcrire_et_traduire(
 
         print(f"\n[{i}/{total}] Réplique de {speaker} ({start:.2f}s -> {end:.2f}s, {duration:.2f}s)")
 
-        # 1. Transcription Faster-Whisper
-        original_text, lang_detected = trans_engine.transcrire_audio(
-            audio_file,
-            fallback_audio_path=original_mix_path,
-            start=start,
-            end=end,
-        )
+        if use_subtitles:
+            original_text, lang_detected = seg["original_text"], source_lang
+        else:
+            original_text, lang_detected = trans_engine.transcrire_audio(
+                audio_file,
+                fallback_audio_path=original_mix_path,
+                start=start,
+                end=end,
+            )
         if not original_text:
             seg_text_file.write_text("", encoding="utf-8")
             print("  (Aucune parole détectée, fichier texte vide créé, réplique ignorée)")
@@ -1154,7 +1178,8 @@ def transcrire_et_traduire(
         # 2. Traduction automatique vers `target_lang` OU mode manuel
         french_pivot_text: Optional[str] = None
         if manual_mode:
-            target_text = existing_manual_texts.get(idx, "")
+            previous_text, previous_original = existing_manual_texts.get(idx, ("", ""))
+            target_text = previous_text if not use_subtitles or previous_original == original_text else ""
             if target_text:
                 print(f"  {lang_info['flag']} [{lang_tag} déjà renseigné] : \"{target_text}\"")
             else:
@@ -1210,7 +1235,10 @@ def transcrire_et_traduire(
         json.dump(dialogues, f, ensure_ascii=False, indent=2)
 
     if manual_mode:
-        generer_fichier_texte_traduction(dialogues, txt_path, target_lang=target_lang)
+        generer_fichier_texte_traduction(
+            dialogues, txt_path, target_lang=target_lang,
+            source_lang=source_lang if use_subtitles else None,
+        )
         tag = "MG" if target_lang == "mg" else lang_tag
         print("\n" + "=" * 70)
         print(f"✅ ÉTAPE 3 TERMINÉE : FICHIER TEXTE ({lang_info['name'].upper()}) PRÊT !")
@@ -1222,7 +1250,8 @@ def transcrire_et_traduire(
         print(f"  2. Pour chaque réplique, écrivez la traduction après '{tag}: '.")
         print("  3. Enregistrez les modifications du fichier.")
         print("  4. Lancez ensuite la commande suivante dans le terminal pour continuer :")
-        print(f"     👉 python pipeline.py <nom_de_la_video> --target-lang {target_lang} --step 4")
+        source_arg = f" --source-lang {source_lang}" if use_subtitles else ""
+        print(f"     👉 python pipeline.py <nom_de_la_video> --target-lang {target_lang} --step 4{source_arg}")
         print("=" * 70 + "\n")
     else:
         print("\n" + "=" * 70)

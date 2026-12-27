@@ -108,6 +108,24 @@ python pipeline.py video.mp4 --target-lang mg --step 4
 python pipeline.py video.mp4 --speakers 2
 ```
 
+### Sous-titres WebVTT
+
+Placez un fichier `.vtt` portant exactement le même nom que la vidéo dans le même
+dossier, puis indiquez la langue du **texte des sous-titres** :
+
+```bash
+python main.py "When the First Vampire Walks Away Episode 1 – Watch Free.ts" --source-lang en
+```
+
+Chaque bloc de sous-titres devient une réplique : son texte remplace la
+transcription Whisper et ses horaires servent à découper l'audio, la vidéo et,
+en mode `stretch_media`, la musique. La diarisation reste utilisée pour associer
+une voix à chaque réplique ; cette association est approximative lorsqu'une
+réplique ne recoupe aucune voix détectée. Les intervalles sans réplique sont
+traités séparément. Les sous-titres chevauchants ou invalides provoquent une erreur.
+Si le VTT change, apparaît ou disparaît, les étapes dépendantes sont recalculées.
+Sans VTT correspondant, le pipeline utilise normalement Whisper.
+
 ### 4. Voix criées et malgache
 
 - **Voix criées** : Whisper retente avec un signal filtré puis avec le mixage original si Demucs a abîmé le cri
